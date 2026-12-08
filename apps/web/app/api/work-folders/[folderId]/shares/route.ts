@@ -4,7 +4,13 @@ import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { getUserCompanyIds } from '@/lib/tenant';
 import { canManageFolderShares, getFolderAccess } from '@/lib/work/folder-access';
-import { createWorkFolderShare } from '@/lib/work/folder-share';
+import {
+  buildWorkBoardUrl,
+  buildWorkFolderShareUrl,
+  createWorkFolderShare,
+  prepareWorkFolderShareLink,
+  resendWorkFolderShare,
+} from '@/lib/work/folder-share';
 
 type Ctx = { params: { folderId: string } };
 
@@ -28,10 +34,17 @@ export async function GET(_req: Request, ctx: Ctx) {
         acceptedAt: true,
         expiresAt: true,
         createdAt: true,
+        token: true,
         user: { select: { id: true, name: true, email: true } },
       },
     });
-    return NextResponse.json({ shares });
+    return NextResponse.json({
+      boardUrl: buildWorkBoardUrl(folderId),
+      shares: shares.map(({ token, ...share }) => ({
+        ...share,
+        inviteUrl: buildWorkFolderShareUrl(token),
+      })),
+    });
   } catch (e) {
     console.error('work folder shares list', e);
     return NextResponse.json({ error: 'Error interno' }, { status: 500 });
@@ -48,6 +61,22 @@ export async function POST(req: Request, ctx: Ctx) {
       return NextResponse.json({ error: 'Sin permiso' }, { status: 403 });
     }
     const body = await req.json().catch(() => ({}));
+    const action = String(body.action || '');
+    if (action === 'resend' || action === 'link') {
+      const shareId = String(body.shareId || '').trim();
+      if (!shareId) return NextResponse.json({ error: 'shareId requerido' }, { status: 400 });
+      const scope = {
+        companyId: access.folder.companyId,
+        folderId,
+        shareId,
+      };
+      const result =
+        action === 'resend'
+          ? await resendWorkFolderShare({ ...scope, invitedById: tenant.userId })
+          : await prepareWorkFolderShareLink(scope);
+      return NextResponse.json(result);
+    }
+
     const email = String(body.email || '').trim();
     const role = body.role === 'editor' ? 'editor' : 'viewer';
     if (!email) return NextResponse.json({ error: 'Email requerido' }, { status: 400 });

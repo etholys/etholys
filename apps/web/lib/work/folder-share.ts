@@ -22,6 +22,128 @@ export function buildWorkFolderShareUrl(token: string, baseUrl?: string): string
   return `${root}/work/shared/${encodeURIComponent(token)}`;
 }
 
+/** Stable in-app URL for people who already belong to the company or already accepted. */
+export function buildWorkBoardUrl(folderId: string, baseUrl?: string): string {
+  const root = (baseUrl || process.env.NEXTAUTH_URL || 'https://app.etholys.com').replace(/\/$/, '');
+  return `${root}/hub/work?nav=folder&id=${encodeURIComponent(folderId)}&view=table`;
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+async function sendWorkFolderInviteEmail(opts: {
+  to: string;
+  folderName: string;
+  inviteUrl: string;
+  accessMode: string;
+  invitedById: string;
+}): Promise<{ sent: boolean }> {
+  const inviter = await prisma.user.findUnique({
+    where: { id: opts.invitedById },
+    select: { name: true },
+  });
+  const who = escapeHtml(inviter?.name || 'Alguém');
+  const board = escapeHtml(opts.folderName);
+  const limited =
+    opts.accessMode === 'external_guest'
+      ? 'O seu acesso é limitado apenas a este tablero partilhado.'
+      : 'Pode abrir este tablero na sua conta Etholys da empresa.';
+  const mail = await sendAuthHtmlEmail({
+    to: opts.to,
+    subject: `Etholys eTask — tablero: ${opts.folderName}`,
+    html: `<p>${who} partilhou consigo o tablero «${board}» no Etholys eTask.</p>
+<p><a href="${opts.inviteUrl}">Abrir tablero</a></p>
+<p style="color:#64748b;font-size:12px">${limited}</p>`,
+  });
+  return { sent: Boolean(mail.sent) };
+}
+
+/**
+ * Reuse a live invite token. If it expired, rotate it (old link stops working)
+ * and extend 90 days. Does not revoke the share or widen access beyond this board.
+ */
+export async function prepareWorkFolderShareLink(opts: {
+  companyId: string;
+  folderId: string;
+  shareId: string;
+}): Promise<{
+  inviteUrl: string;
+  refreshed: boolean;
+  email: string;
+  accessMode: string;
+  expiresAt: string | null;
+  folderName: string;
+}> {
+  const share = await prisma.workFolderShare.findFirst({
+    where: {
+      id: opts.shareId,
+      folderId: opts.folderId,
+      companyId: opts.companyId,
+      status: 'active',
+    },
+    include: { folder: { select: { id: true, name: true, isActive: true } } },
+  });
+  if (!share?.folder?.isActive) throw new Error('Invitación no encontrada');
+
+  const expired = Boolean(share.expiresAt && share.expiresAt.getTime() <= Date.now());
+  let token = share.token;
+  let expiresAt = share.expiresAt;
+  let refreshed = false;
+  if (expired) {
+    token = generateToken();
+    expiresAt = expiresInDays(90);
+    refreshed = true;
+    await prisma.workFolderShare.update({
+      where: { id: share.id },
+      data: { token, expiresAt },
+    });
+  }
+
+  if (share.accessMode === 'external_guest') {
+    await ensureWorkShareMagic(share.id, {
+      magicLoginToken: share.magicLoginToken,
+      magicLoginExpiresAt: share.magicLoginExpiresAt,
+    });
+  }
+
+  return {
+    inviteUrl: buildWorkFolderShareUrl(token),
+    refreshed,
+    email: share.email,
+    accessMode: share.accessMode,
+    expiresAt: expiresAt ? expiresAt.toISOString() : null,
+    folderName: share.folder.name,
+  };
+}
+
+/** Resend the same board-only invite. Reuses a valid token; refreshes it only when expired. */
+export async function resendWorkFolderShare(opts: {
+  companyId: string;
+  folderId: string;
+  shareId: string;
+  invitedById: string;
+}): Promise<{ inviteUrl: string; refreshed: boolean; emailSent: boolean; expiresAt: string | null }> {
+  const prepared = await prepareWorkFolderShareLink(opts);
+  const mail = await sendWorkFolderInviteEmail({
+    to: prepared.email,
+    folderName: prepared.folderName,
+    inviteUrl: prepared.inviteUrl,
+    accessMode: prepared.accessMode,
+    invitedById: opts.invitedById,
+  });
+  return {
+    inviteUrl: prepared.inviteUrl,
+    refreshed: prepared.refreshed,
+    emailSent: mail.sent,
+    expiresAt: prepared.expiresAt,
+  };
+}
+
 export async function getWorkFolderShareCompanyIds(userId: string): Promise<string[]> {
   const emails = await emailsForUser(userId);
   const rows = await prisma.workFolderShare.findMany({
@@ -238,24 +360,15 @@ export async function createWorkFolderShare(opts: {
   });
 
   const inviteUrl = buildWorkFolderShareUrl(token);
-  const inviter = await prisma.user.findUnique({
-    where: { id: opts.invitedById },
-    select: { name: true },
-  });
-
   const mail =
     opts.sendEmail === false
       ? { sent: false }
-      : await sendAuthHtmlEmail({
+      : await sendWorkFolderInviteEmail({
           to: email,
-          subject: `Etholys eTask — tablero: ${folder.name}`,
-          html: `<p>${inviter?.name || 'Alguém'} partilhou consigo o tablero «${folder.name}» no Etholys eTask.</p>
-<p><a href="${inviteUrl}">Abrir tablero</a></p>
-<p style="color:#64748b;font-size:12px">${
-            accessMode === 'external_guest'
-              ? 'O seu acesso é limitado apenas a este tablero partilhado.'
-              : 'Pode abrir este tablero na sua conta Etholys da empresa.'
-          }</p>`,
+          folderName: folder.name,
+          inviteUrl,
+          accessMode,
+          invitedById: opts.invitedById,
         });
 
   return {

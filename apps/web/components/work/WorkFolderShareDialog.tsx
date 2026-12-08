@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { Lock, Users, X } from 'lucide-react';
+import { Link2, Lock, Users, X } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
 type UserRow = { id: string; name?: string | null; email?: string | null };
@@ -17,8 +17,36 @@ type ShareRow = {
   role: string;
   accessMode: string;
   acceptedAt?: string | null;
+  expiresAt?: string | null;
+  inviteUrl?: string | null;
   user?: UserRow | null;
 };
+
+function workBoardUrl(folderId: string) {
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  return `${origin}/hub/work?nav=folder&id=${encodeURIComponent(folderId)}&view=table`;
+}
+
+async function writeClipboard(value: string) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(value);
+      return;
+    }
+  } catch {
+    // Some browsers reject Clipboard API unless the document is focused.
+  }
+  const el = document.createElement('textarea');
+  el.value = value;
+  el.setAttribute('readonly', '');
+  el.style.position = 'fixed';
+  el.style.left = '-9999px';
+  document.body.appendChild(el);
+  el.select();
+  const ok = document.execCommand('copy');
+  el.remove();
+  if (!ok) throw new Error('copy');
+}
 type BoardVisibility = 'PERSONAL' | 'SHARED';
 
 export function WorkFolderShareDialog({
@@ -49,7 +77,8 @@ export function WorkFolderShareDialog({
   const [saving, setSaving] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [lastInviteUrl, setLastInviteUrl] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const pendingOrGuestShares = shares.filter(
     (s) => s.accessMode === 'external_guest' || !s.acceptedAt,
@@ -141,7 +170,7 @@ export function WorkFolderShareDialog({
     }
     setSaving(true);
     setError(null);
-    setLastInviteUrl(null);
+    setNotice(null);
     try {
       const res = await fetch(`/api/work-folders/${folderId}/shares`, {
         method: 'POST',
@@ -154,9 +183,104 @@ export function WorkFolderShareDialog({
         return;
       }
       setEmailDraft('');
-      if (data?.inviteUrl) setLastInviteUrl(String(data.inviteUrl));
+      if (data?.emailSent === false) {
+        setNotice(
+          t(
+            'Email was not sent. Copy the link.',
+            'No se envió el email. Copia el enlace.',
+            'O email não foi enviado. Copia o link.',
+          ),
+        );
+      }
       reload();
       onSaved();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const markCopied = (key: string) => {
+    setCopiedKey(key);
+    window.setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 1600);
+  };
+
+  const copyValue = async (key: string, value: string) => {
+    try {
+      await writeClipboard(value);
+      markCopied(key);
+      setError(null);
+    } catch {
+      setError(t('Could not copy', 'No se pudo copiar', 'Não foi possível copiar'));
+    }
+  };
+
+  const copyBoardLink = () => {
+    void copyValue('board', workBoardUrl(folderId));
+  };
+
+  const patchShareLink = (shareId: string, inviteUrl: string, expiresAt?: string | null) => {
+    setShares((prev) =>
+      prev.map((s) =>
+        s.id === shareId ? { ...s, inviteUrl, expiresAt: expiresAt ?? s.expiresAt } : s,
+      ),
+    );
+  };
+
+  const ensureInviteUrl = async (share: ShareRow): Promise<string | null> => {
+    const expired = !!share.expiresAt && new Date(share.expiresAt).getTime() <= Date.now();
+    if (share.inviteUrl && !expired) return share.inviteUrl;
+    const res = await fetch(`/api/work-folders/${folderId}/shares`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'link', shareId: share.id }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.inviteUrl) {
+      setError(data?.error || t('Could not copy', 'No se pudo copiar', 'Não foi possível copiar'));
+      return null;
+    }
+    patchShareLink(share.id, String(data.inviteUrl), data.expiresAt ?? null);
+    return String(data.inviteUrl);
+  };
+
+  const copyInviteLink = async (share: ShareRow) => {
+    setSaving(true);
+    setError(null);
+    try {
+      const url = await ensureInviteUrl(share);
+      if (!url) return;
+      await copyValue(`share:${share.id}`, url);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const resendShare = async (shareId: string) => {
+    setSaving(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await fetch(`/api/work-folders/${folderId}/shares`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'resend', shareId }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(data?.error || t('Could not resend', 'No se pudo reenviar', 'Não foi possível reenviar'));
+        return;
+      }
+      if (data?.inviteUrl) patchShareLink(shareId, String(data.inviteUrl), data.expiresAt ?? null);
+      setNotice(
+        data?.emailSent
+          ? t('Invite resent', 'Invitación reenviada', 'Convite reenviado')
+          : t(
+              'Email was not sent. Copy the link.',
+              'No se envió el email. Copia el enlace.',
+              'O email não foi enviado. Copia o link.',
+            ),
+      );
+      markCopied(`resent:${shareId}`);
     } finally {
       setSaving(false);
     }
@@ -240,7 +364,7 @@ export function WorkFolderShareDialog({
       setMembers(data?.folder?.members ?? []);
       setVisibility('PERSONAL');
       setShares([]);
-      setLastInviteUrl(null);
+      setNotice(null);
       onSaved();
     } finally {
       setSaving(false);
@@ -338,6 +462,24 @@ export function WorkFolderShareDialog({
                 </div>
               </div>
 
+              {isShared && (
+                <button
+                  type="button"
+                  onClick={copyBoardLink}
+                  title={t(
+                    'Opens this board in the app',
+                    'Abre este tablero en la app',
+                    'Abre este quadro na app',
+                  )}
+                  className="flex w-full items-center justify-center gap-2 rounded-xl bg-teal-600 px-3 py-2 text-sm font-medium text-white transition hover:bg-teal-500"
+                >
+                  <Link2 className="h-3.5 w-3.5" />
+                  {copiedKey === 'board'
+                    ? t('Copied', 'Copiado', 'Copiado')
+                    : t('Copy link', 'Copiar enlace', 'Copiar link')}
+                </button>
+              )}
+
               <div className="flex flex-wrap gap-2">
                 <select
                   value={pickUserId}
@@ -396,16 +538,12 @@ export function WorkFolderShareDialog({
                     {t('Send invite', 'Enviar', 'Enviar')}
                   </button>
                 </div>
-                {lastInviteUrl && (
-                  <p className="mt-2 break-all text-[10px] text-slate-500">
-                    {t('Link', 'Enlace', 'Link')}: {lastInviteUrl}
-                  </p>
-                )}
               </div>
 
               {error && <p className="text-xs text-rose-600">{error}</p>}
+              {notice && !error && <p className="text-xs font-medium text-teal-700">{notice}</p>}
 
-              <ul className="max-h-56 space-y-1 overflow-y-auto">
+              <ul className="max-h-72 space-y-1 overflow-y-auto">
                 <li className="flex items-center gap-2 rounded-lg border border-slate-100 bg-slate-50/80 px-2.5 py-2">
                   <span className="min-w-0 flex-1 truncate text-sm text-slate-800">
                     {owner?.name || owner?.email || t('You (owner)', 'Tú (dueño)', 'Tu (dono)')}
@@ -449,29 +587,58 @@ export function WorkFolderShareDialog({
                 {pendingOrGuestShares.map((s) => (
                   <li
                     key={s.id}
-                    className="flex items-center gap-2 rounded-lg border border-teal-100 bg-teal-50/40 px-2.5 py-2"
+                    className="rounded-lg border border-teal-100 bg-teal-50/40 px-2.5 py-2"
                   >
-                    <span className="min-w-0 flex-1 truncate text-sm text-slate-800">
-                      {s.email}
-                      <span className="ml-1 text-[10px] text-teal-700">
-                        {s.acceptedAt
-                          ? t('guest', 'invitado', 'convidado')
-                          : t('pending', 'pendiente', 'pendente')}
+                    <div className="flex items-center gap-2">
+                      <span className="min-w-0 flex-1 truncate text-sm text-slate-800">
+                        {s.email}
+                        <span className="ml-1 text-[10px] text-teal-700">
+                          {s.acceptedAt
+                            ? t('guest', 'invitado', 'convidado')
+                            : t('pending', 'pendiente', 'pendente')}
+                        </span>
                       </span>
-                    </span>
-                    <span className="text-[10px] text-slate-500">
-                      {s.role === 'editor'
-                        ? t('Editor', 'Editor', 'Editor')
-                        : t('Viewer', 'Lector', 'Leitor')}
-                    </span>
-                    <button
-                      type="button"
-                      disabled={saving}
-                      onClick={() => void revokeShareAndReload(s.id)}
-                      className="text-xs font-medium text-rose-600 hover:underline disabled:opacity-40"
-                    >
-                      {t('Remove', 'Quitar', 'Remover')}
-                    </button>
+                      <span className="text-[10px] text-slate-500">
+                        {s.role === 'editor'
+                          ? t('Editor', 'Editor', 'Editor')
+                          : t('Viewer', 'Lector', 'Leitor')}
+                      </span>
+                    </div>
+                    <div className="mt-1.5 flex flex-wrap items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        disabled={saving}
+                        title={t(
+                          'Invite link for this person',
+                          'Enlace de invitación de esta persona',
+                          'Link de convite desta pessoa',
+                        )}
+                        onClick={() => void copyInviteLink(s)}
+                        className="rounded-md bg-teal-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-teal-500 disabled:opacity-40"
+                      >
+                        {copiedKey === `share:${s.id}`
+                          ? t('Copied', 'Copiado', 'Copiado')
+                          : t('Copy link', 'Copiar enlace', 'Copiar link')}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => void resendShare(s.id)}
+                        className="text-xs font-medium text-teal-700 hover:underline disabled:opacity-40"
+                      >
+                        {copiedKey === `resent:${s.id}`
+                          ? t('Sent', 'Enviado', 'Enviado')
+                          : t('Resend', 'Reenviar', 'Reenviar')}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => void revokeShareAndReload(s.id)}
+                        className="text-xs font-medium text-rose-600 hover:underline disabled:opacity-40"
+                      >
+                        {t('Remove', 'Quitar', 'Remover')}
+                      </button>
+                    </div>
                   </li>
                 ))}
               </ul>
