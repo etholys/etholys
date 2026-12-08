@@ -1,5 +1,6 @@
 'use client';
 
+import { fetchMeetJson } from '@/lib/meet/fetch-json';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Loader2, UserPlus, X } from 'lucide-react';
 
@@ -49,9 +50,10 @@ export function MeetGuestPicker({ locale, companyId, emails, onChange, placehold
     if (!companyId) return;
     let cancelled = false;
     setLoading(true);
-    void fetch(`/api/meet/contacts?companyId=${encodeURIComponent(companyId)}`)
-      .then((r) => r.json())
-      .then((d) => {
+    void fetchMeetJson<{ contacts?: MeetGuestSuggestion[] }>(
+      `/api/meet/contacts?companyId=${encodeURIComponent(companyId)}`,
+    )
+      .then(({ data: d }) => {
         if (cancelled) return;
         setSuggestions(Array.isArray(d.contacts) ? d.contacts : []);
       })
@@ -97,12 +99,14 @@ export function MeetGuestPicker({ locale, companyId, emails, onChange, placehold
 
   async function persistContact(email: string, name: string) {
     if (!companyId) return false;
-    const r = await fetch('/api/meet/contacts', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ companyId, email, name: name.trim() }),
-    });
-    const d = (await r.json()) as { contact?: MeetGuestSuggestion };
+    const { res: r, data: d } = await fetchMeetJson<{ contact?: MeetGuestSuggestion }>(
+      '/api/meet/contacts',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ companyId, email, name: name.trim() }),
+      },
+    );
     if (!r.ok || !d.contact) return false;
     setSuggestions((prev) => {
       const without = prev.filter((row) => row.email !== d.contact!.email);

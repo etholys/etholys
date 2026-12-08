@@ -47,6 +47,7 @@ import {
   type MeetEventDetail,
 } from '@/components/meet/MeetEventDetailPopup';
 import { MeetExternalJoinPrompt } from '@/components/meet/MeetExternalJoinPrompt';
+import { fetchMeetJson, readResponseJson } from '@/lib/meet/fetch-json';
 import {
   meetHubJoinPath,
   meetJoinTargetId,
@@ -181,8 +182,9 @@ function MeetHubContent() {
     let cancelled = false;
     void (async () => {
       try {
-        const r = await fetch('/api/meet/status');
-        const d = (await r.json()) as { baseUrl?: string; isDemo?: boolean };
+        const { res: r, data: d } = await fetchMeetJson<{ baseUrl?: string; isDemo?: boolean }>(
+          '/api/meet/status',
+        );
         if (!cancelled && r.ok) {
           setVideoStatus({ baseUrl: d.baseUrl || '', isDemo: Boolean(d.isDemo) });
         }
@@ -200,10 +202,9 @@ function MeetHubContent() {
     setLoading(true);
     setError(null);
     try {
-      const r = await fetch(
+      const { res: r, data: d } = await fetchMeetJson<{ sessions?: MeetSessionRow[]; error?: string }>(
         `/api/meet/sessions?companyId=${encodeURIComponent(companyId)}&limit=400`,
       );
-      const d = (await r.json()) as { sessions?: MeetSessionRow[]; error?: string };
       if (!r.ok) throw new Error(d.error || 'Error');
       setSessions(d.sessions ?? []);
     } catch (e) {
@@ -226,8 +227,9 @@ function MeetHubContent() {
     let cancelled = false;
     void (async () => {
       try {
-        const r = await fetch(`/api/projects?companyId=${encodeURIComponent(companyId)}`);
-        const d = (await r.json()) as { projects?: { id: string; name: string }[] };
+        const { res: r, data: d } = await fetchMeetJson<{ projects?: { id: string; name: string }[] }>(
+          `/api/projects?companyId=${encodeURIComponent(companyId)}`,
+        );
         if (!cancelled && r.ok) setProjects(d.projects ?? []);
       } catch {
         if (!cancelled) setProjects([]);
@@ -240,8 +242,9 @@ function MeetHubContent() {
 
   const loadConnections = useCallback(async () => {
     try {
-      const response = await fetch('/api/meet/calendar/connections');
-      const data = (await response.json()) as typeof connections & { error?: string };
+      const { res: response, data } = await fetchMeetJson<typeof connections & { error?: string }>(
+        '/api/meet/calendar/connections',
+      );
       if (response.ok && data) {
         setConnections({
           google: data.google,
@@ -351,7 +354,7 @@ function MeetHubContent() {
             'UTC',
         }),
       });
-      const d = (await r.json()) as {
+      const d = (await readResponseJson(r)) as {
         session?: { id: string; meetingUrl?: string | null };
         error?: string;
       };
@@ -376,7 +379,7 @@ function MeetHubContent() {
                 'UTC',
             }),
           });
-          const calendarData = (await calendarResponse.json()) as {
+          const calendarData = (await readResponseJson(calendarResponse)) as {
             error?: string;
             event?: { htmlLink?: string };
           };
@@ -481,7 +484,7 @@ function MeetHubContent() {
           timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
         }),
       });
-      const d = (await r.json()) as { error?: string; event?: { htmlLink?: string } };
+      const d = (await readResponseJson(r)) as { error?: string; event?: { htmlLink?: string } };
       if (!r.ok) throw new Error(d.error || 'Error');
       if (d.event?.htmlLink) window.open(d.event.htmlLink, '_blank', 'noopener,noreferrer');
     } catch (err) {
@@ -504,7 +507,7 @@ function MeetHubContent() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ companyId, forceFull }),
         });
-        const d = (await r.json()) as {
+        const d = (await readResponseJson(r)) as {
           error?: string;
           imported?: number;
           updated?: number;
@@ -588,7 +591,7 @@ function MeetHubContent() {
         const response = await fetch(
           `/api/meet/sessions/${detailSessionId}?companyId=${encodeURIComponent(companyId)}`,
         );
-        const data = (await response.json()) as { session?: MeetEventDetail; error?: string };
+        const data = (await readResponseJson(response)) as { session?: MeetEventDetail; error?: string };
         if (!cancelled && response.ok && data.session) {
           setDetailSessionFull(data.session);
         }

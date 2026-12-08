@@ -170,10 +170,12 @@ docker logs --tail 30 jitsi-docker-jicofo-1   # "Registered" + bridge added
 docker logs jitsi-docker-prosody-1 2>&1 | grep 'Authenticated as focus' | tail -3
 ```
 
-**TURN/Coturn** ainda não está neste piloto: redes corporativas/móveis simétricas podem continuar
-com ICE fraco (sintoma clássico: áudio só num sentido no telemóvel — outros ouvem-te, tu não
-ouves os outros). Abrir Coturn (3478/5349 + relay) é o próximo passo de infra; o cliente já
-tenta desbloquear autoplay/`play()` de tracks remotas após gesto e no join (Hub +
+**TURN/Coturn** ainda não está neste piloto (não há `TURN_*` no `.env` do stack de vídeo): redes
+corporativas/institucionais que bloqueiam UDP 10000 podem entrar na sala mas falhar câmara/microfone
+(sintoma clássico: UI ok, media morta; ou áudio só num sentido). Abrir Coturn (3478/5349 + relay)
+com credenciais geradas no servidor — **sem inventar secrets no git** — é o próximo passo de infra.
+O Caddy em `meet.*` e o Hub enviam `Permissions-Policy` para câmara/microfone/display-capture; o
+cliente distingue erro de permissão vs rede e tenta desbloquear autoplay/`play()` após gesto (Hub +
 `custom-config.js`).
 
 **Caddy em `meet.*`:** não usar `encode gzip` global no bloco do vídeo — comprimir o upgrade

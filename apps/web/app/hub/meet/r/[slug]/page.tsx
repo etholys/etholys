@@ -1,5 +1,6 @@
 'use client';
 
+import { fetchMeetJson } from '@/lib/meet/fetch-json';
 import { Suspense, useEffect, useState } from 'react';
 import { useParams, useRouter, useSearchParams } from 'next/navigation';
 import { Loader2 } from 'lucide-react';
@@ -19,8 +20,9 @@ function MeetRoomResolveContent() {
     (async () => {
       try {
         const qs = companyId ? `?companyId=${encodeURIComponent(companyId)}` : '';
-        const r = await fetch(`/api/meet/rooms/${encodeURIComponent(slug)}${qs}`);
-        const d = (await r.json()) as { joinPath?: string; error?: string };
+        const { res: r, data: d } = await fetchMeetJson<{ joinPath?: string; error?: string }>(
+          `/api/meet/rooms/${encodeURIComponent(slug)}${qs}`,
+        );
         if (!r.ok || !d.joinPath) throw new Error(d.error || 'Sala não encontrada');
         if (!cancelled) router.replace(d.joinPath);
       } catch (e) {

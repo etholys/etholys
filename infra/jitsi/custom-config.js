@@ -81,6 +81,19 @@ config.hideConferenceSubject = true;
 config.hideConferenceTimer = false;
 config.prejoinConfig = config.prejoinConfig || {};
 config.prejoinConfig.enabled = true;
+// Áudio/vídeo: não começar mudo; GUM activo; sem deep-link para apps nativas.
+config.startWithAudioMuted = false;
+config.startWithVideoMuted = false;
+config.startSilent = false;
+config.disableInitialGUM = false;
+config.enableNoAudioDetection = true;
+config.enableNoisyMicDetection = true;
+// P2P ajuda em 1:1; em redes institucionais o bridge+UDP 10000 (ou TURN futuro) é crítico.
+config.p2p = config.p2p || {};
+config.p2p.enabled = true;
+config.p2p.stunServers = config.p2p.stunServers || [
+  { urls: 'stun:meet-jit-si-turnrelay.jitsi.net:443' },
+];
 
 config.breakoutRooms = config.breakoutRooms || {};
 config.breakoutRooms.hideAddRoomButton = false;

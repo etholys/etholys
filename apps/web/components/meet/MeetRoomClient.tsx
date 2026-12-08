@@ -42,6 +42,7 @@ import { type MeetJoinSetupPrefs } from '@/components/meet/MeetJoinSetupDialog';
 import { PendingMeetRecordingBanner } from '@/components/meet/PendingMeetRecordingBanner';
 import { resolveMeetSpeechLanguage, type MeetSpeechLanguage } from '@/lib/meet/language';
 import { queueMeetRecordingUpload } from '@/lib/meet/flush-pending-recording';
+import { fetchMeetJson, readResponseJson } from '@/lib/meet/fetch-json';
 
 type SessionRow = {
   id: string;
@@ -202,6 +203,11 @@ export function MeetRoomClient({ sessionId }: Props) {
   const hadParticipantsRef = useRef(false);
   /** Evita encerrar a reunião só porque o utilizador mudou de aba (falsos videoConferenceLeft). */
   const lastHiddenAtRef = useRef(0);
+  /** Após o primeiro auth resolve, nunca desmontar a sala se o status voltar a loading. */
+  const [authGateOpen, setAuthGateOpen] = useState(false);
+  /** Remount controlado só para recuperar de leave falso em background — sem Document PiP. */
+  const [conferenceEpoch, setConferenceEpoch] = useState(0);
+  const pendingBackgroundRejoinRef = useRef(false);
   const segmentsRef = useRef<TranscriptSegment[]>([]);
   const transcriptionStartedAtRef = useRef<number | null>(null);
   const transcriptionWantedRef = useRef(false);
@@ -209,6 +215,10 @@ export function MeetRoomClient({ sessionId }: Props) {
   const browserSttRef = useRef<BrowserLiveStt | null>(null);
   const serverTranscriptSeenRef = useRef(false);
   const onBrowserTextRef = useRef<(text: string, isFinal: boolean) => void>(() => undefined);
+
+  useEffect(() => {
+    if (authStatus !== 'loading') setAuthGateOpen(true);
+  }, [authStatus]);
 
   useEffect(() => {
     segmentsRef.current = segments;
@@ -238,27 +248,28 @@ export function MeetRoomClient({ sessionId }: Props) {
     setLoading(true);
     setError(null);
     try {
-      const r = await fetch(
-        `/api/meet/sessions/${sessionId}?companyId=${encodeURIComponent(companyId)}`,
-      );
-      const d = (await r.json()) as { session?: SessionRow; isHost?: boolean; error?: string };
-      if (!r.ok) throw new Error(d.error || 'Error');
-      if (d.session?.seriesParentId && d.session.seriesParentId !== sessionId) {
+      const { res, data } = await fetchMeetJson<{
+        session?: SessionRow;
+        isHost?: boolean;
+      }>(`/api/meet/sessions/${sessionId}?companyId=${encodeURIComponent(companyId)}`);
+      if (!res.ok) throw new Error(data.error || 'Error');
+      if (data.session?.seriesParentId && data.session.seriesParentId !== sessionId) {
         router.replace(
-          `/hub/meet/${d.session.seriesParentId}?companyId=${encodeURIComponent(companyId)}`,
+          `/hub/meet/${data.session.seriesParentId}?companyId=${encodeURIComponent(companyId)}`,
         );
         return;
       }
-      setSession(d.session ?? null);
+      setSession(data.session ?? null);
       setIsHost(
         Boolean(
-          d.isHost ||
-            (currentUserId && d.session?.createdById && d.session.createdById === currentUserId),
+          data.isHost ||
+            (currentUserId && data.session?.createdById && data.session.createdById === currentUserId),
         ),
       );
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Error');
-      setSession(null);
+      // Não limpar a sessão já montada — evita hangup ao falhar um refresh em background.
+      setSession((prev) => prev);
     } finally {
       setLoading(false);
     }
@@ -280,41 +291,41 @@ export function MeetRoomClient({ sessionId }: Props) {
   useEffect(() => {
     if (!companyId) return;
     void Promise.all([
-      fetch('/api/meet/status')
-        .then((r) => r.json())
-        .then((d) => {
-          const liveOn = Boolean(d.liveTranscriptionEnabled);
-          const browserOk = browserLiveSttSupported();
-          setFeatures({
-            liveTranscriptionEnabled: liveOn,
-            whisperTranscriptionEnabled: Boolean(d.whisperTranscriptionEnabled),
-            cloudStorageReady: Boolean(d.cloudStorageReady),
-          });
-          setJoinPrefs((prev) => ({
-            ...prev,
-            // Texto ao vivo por omissão; nunca gravar vídeo sozinho ao entrar
-            enableLiveTranscript: liveOn || browserOk,
-            enableCloudRecording: false,
-          }));
-        }),
-      fetch(
+      fetchMeetJson<{
+        liveTranscriptionEnabled?: boolean;
+        whisperTranscriptionEnabled?: boolean;
+        cloudStorageReady?: boolean;
+      }>('/api/meet/status').then(({ data: d }) => {
+        const liveOn = Boolean(d.liveTranscriptionEnabled);
+        const browserOk = browserLiveSttSupported();
+        setFeatures({
+          liveTranscriptionEnabled: liveOn,
+          whisperTranscriptionEnabled: Boolean(d.whisperTranscriptionEnabled),
+          cloudStorageReady: Boolean(d.cloudStorageReady),
+        });
+        setJoinPrefs((prev) => ({
+          ...prev,
+          // Texto ao vivo por omissão; nunca gravar vídeo sozinho ao entrar
+          enableLiveTranscript: liveOn || browserOk,
+          enableCloudRecording: false,
+        }));
+      }),
+      fetchMeetJson<{ segments?: any[] }>(
         `/api/meet/sessions/${sessionId}/transcript?companyId=${encodeURIComponent(companyId)}`,
-      )
-        .then((r) => r.json())
-        .then((d) => {
-          if (!Array.isArray(d.segments)) return;
-          setSegments(
-            d.segments.map((row: any) => ({
-              messageId: row.messageId,
-              participantId: row.participantId || undefined,
-              participantName: row.participantName,
-              text: row.text,
-              language: row.language || undefined,
-              startedAt: row.startedAt,
-              final: true,
-            })),
-          );
-        }),
+      ).then(({ data: d }) => {
+        if (!Array.isArray(d.segments)) return;
+        setSegments(
+          d.segments.map((row: any) => ({
+            messageId: row.messageId,
+            participantId: row.participantId || undefined,
+            participantName: row.participantName,
+            text: row.text,
+            language: row.language || undefined,
+            startedAt: row.startedAt,
+            final: true,
+          })),
+        );
+      }),
     ]).catch(() => {
       // A sala continua funcional mesmo se o estado auxiliar ainda não estiver disponível.
     });
@@ -325,11 +336,7 @@ export function MeetRoomClient({ sessionId }: Props) {
     let cancelled = false;
     const pull = async () => {
       try {
-        const response = await fetch(
-          `/api/meet/sessions/${sessionId}/transcript?companyId=${encodeURIComponent(companyId)}`,
-        );
-        if (!response.ok) return;
-        const data = (await response.json()) as {
+        const { res: response, data } = await fetchMeetJson<{
           segments?: Array<{
             messageId: string;
             participantId?: string | null;
@@ -338,7 +345,8 @@ export function MeetRoomClient({ sessionId }: Props) {
             language?: string | null;
             startedAt: string;
           }>;
-        };
+        }>(`/api/meet/sessions/${sessionId}/transcript?companyId=${encodeURIComponent(companyId)}`);
+        if (!response.ok) return;
         if (cancelled || !Array.isArray(data.segments) || data.segments.length === 0) return;
         setSegments((current) => {
           const interim = current.filter((row) => !row.final);
@@ -442,17 +450,20 @@ export function MeetRoomClient({ sessionId }: Props) {
   }, []);
 
   useEffect(() => {
-    const markAway = () => {
-      lastHiddenAtRef.current = Date.now();
-    };
+    // Só visibilitychange — blur dispara ao focar o iframe da sala e gerava leave falso.
     const onVisibility = () => {
-      if (document.visibilityState === 'hidden') markAway();
+      if (document.visibilityState === 'hidden') {
+        lastHiddenAtRef.current = Date.now();
+        return;
+      }
+      if (pendingBackgroundRejoinRef.current && !closingRef.current && !leaveQuietRef.current) {
+        pendingBackgroundRejoinRef.current = false;
+        setConferenceEpoch((n) => n + 1);
+      }
     };
     document.addEventListener('visibilitychange', onVisibility);
-    window.addEventListener('blur', markAway);
     return () => {
       document.removeEventListener('visibilitychange', onVisibility);
-      window.removeEventListener('blur', markAway);
     };
   }, []);
 
@@ -898,10 +909,9 @@ export function MeetRoomClient({ sessionId }: Props) {
         : '';
       if (companyId) {
         try {
-          const tr = await fetch(
+          const { data: td } = await fetchMeetJson<{ transcriptText?: string; source?: string }>(
             `/api/meet/sessions/${sessionId}/transcript?companyId=${encodeURIComponent(companyId)}`,
           );
-          const td = (await tr.json()) as { transcriptText?: string; source?: string };
           if (
             joinPrefsRef.current.enableLiveTranscript &&
             (td.transcriptText || '').trim().length > transcript.length
@@ -939,7 +949,7 @@ export function MeetRoomClient({ sessionId }: Props) {
             ),
           });
           if (!response.ok) {
-            const data = (await response.json().catch(() => ({}))) as { error?: string };
+            const data = await readResponseJson<{ error?: string }>(response);
             throw new Error(data.error || 'Falha ao encerrar reunião');
           }
           setSession((s) => (s ? { ...s, status: 'ended' } : s));
@@ -1285,7 +1295,7 @@ export function MeetRoomClient({ sessionId }: Props) {
           <div className="relative min-h-0 w-full flex-1">
             <div className="relative h-full min-h-0 w-full overflow-hidden rounded-2xl bg-slate-950">
             <div className="relative h-full min-h-0 w-full">
-              {session.meetingUrl && canEmbedChorusRoom(session.meetingUrl) && authStatus === 'loading' ? (
+              {session.meetingUrl && canEmbedChorusRoom(session.meetingUrl) && !authGateOpen ? (
                 <div className="flex h-full flex-col items-center justify-center gap-3">
                   <Loader2 className="h-8 w-8 animate-spin text-white/70" />
                   <p className="text-xs text-white/50">
@@ -1294,6 +1304,7 @@ export function MeetRoomClient({ sessionId }: Props) {
                 </div>
               ) : session.meetingUrl && canEmbedChorusRoom(session.meetingUrl) ? (
                 <MeetConferenceFrame
+                  key={conferenceEpoch}
                   ref={conferenceRef}
                   meetingUrl={session.meetingUrl}
                   title={session.title}
@@ -1341,12 +1352,17 @@ export function MeetRoomClient({ sessionId }: Props) {
                       leaveQuietRef.current = false;
                       return;
                     }
-                    // Falsos videoConferenceLeft ao mudar de aba / PiP / blur — não expulsar.
-                    if (document.visibilityState === 'hidden') return;
-                    if (typeof document.hasFocus === 'function' && !document.hasFocus()) {
-                      if (Date.now() - lastHiddenAtRef.current < 45_000) return;
+                    // Minimizar / mudar de aba: leave falso — não sair; remount ao voltar.
+                    // Não usar document.hasFocus(): o iframe da sala rouba o foco e parece blur.
+                    if (document.visibilityState === 'hidden') {
+                      pendingBackgroundRejoinRef.current = true;
+                      return;
                     }
-                    if (Date.now() - lastHiddenAtRef.current < 45_000) return;
+                    if (lastHiddenAtRef.current > 0 && Date.now() - lastHiddenAtRef.current < 15_000) {
+                      pendingBackgroundRejoinRef.current = false;
+                      setConferenceEpoch((n) => n + 1);
+                      return;
+                    }
                     void leaveToMeetHome();
                   }}
                   onRecordingStatus={(state) => {

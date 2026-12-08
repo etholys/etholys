@@ -166,6 +166,39 @@ function chorusRoomConnectError(locale: string): string {
   return 'Fallo al conectar con la sala de CHORUS';
 }
 
+function chorusAvDeviceError(locale: string, raw?: string | null): string {
+  const detail = (raw || '').toLowerCase();
+  const permission =
+    /notallowed|permission|denied|securityerror|NotAllowedError/i.test(detail);
+  const missing =
+    /notfound|DevicesNotFound|Overconstrained|NotReadableError|TrackStartError/i.test(detail);
+  if (permission) {
+    if (locale === 'pt') {
+      return 'O browser bloqueou a câmara ou o microfone. Permite o acesso a este site e volta a tentar.';
+    }
+    if (locale === 'en') {
+      return 'The browser blocked the camera or microphone. Allow access for this site and try again.';
+    }
+    return 'El navegador bloqueó la cámara o el micrófono. Permite el acceso a este sitio e inténtalo de nuevo.';
+  }
+  if (missing) {
+    if (locale === 'pt') {
+      return 'Não foi possível usar a câmara ou o microfone neste dispositivo. Verifica se estão ligados e livres.';
+    }
+    if (locale === 'en') {
+      return 'Could not use the camera or microphone on this device. Check they are connected and free.';
+    }
+    return 'No se pudo usar la cámara o el micrófono en este dispositivo. Comprueba que estén conectados y libres.';
+  }
+  if (locale === 'pt') {
+    return 'Áudio/vídeo bloqueado pela rede ou pelo browser. Em instituições, peçam para libertar câmara/microfone e o domínio da sala; redes que cortam UDP precisam de relay (TURN).';
+  }
+  if (locale === 'en') {
+    return 'Audio/video blocked by the network or browser. At institutions, allow camera/microphone and the room domain; UDP-blocked networks need TURN relay.';
+  }
+  return 'Audio/vídeo bloqueado por la red o el navegador. En instituciones, permitan cámara/micrófono y el dominio de la sala; redes que cortan UDP necesitan relay (TURN).';
+}
+
 /** Carrega o script da API externa; falhas não ficam em cache (permite Actualizar / remount). */
 function loadExternalApi(origin: string, locale: string): Promise<void> {
   if (window.JitsiMeetExternalAPI) return Promise.resolve();
@@ -952,7 +985,15 @@ export const MeetConferenceFrame = forwardRef<MeetConferenceHandle, Props>(
           };
           api.addListener('conferenceFailed', onFatal);
           api.addListener('connectionFailed', onFatal);
-          api.addListener('errorOccurred', (payload: { error?: { message?: string; isFatal?: boolean } }) => {
+          api.addListener('errorOccurred', (payload: {
+            error?: { message?: string; name?: string; isFatal?: boolean };
+            message?: string;
+          }) => {
+            const msg = payload?.error?.message || payload?.error?.name || payload?.message || '';
+            if (/gum|getUserMedia|microphone|camera|device|permission|NotAllowed|NotReadable|NotFound/i.test(msg)) {
+              callbacksRef.current.onError?.(chorusAvDeviceError(locale, msg));
+              return;
+            }
             if (payload?.error?.isFatal) onFatal(payload);
           });
 
@@ -982,10 +1023,15 @@ export const MeetConferenceFrame = forwardRef<MeetConferenceHandle, Props>(
         resizeObserver?.disconnect();
         const current = apiRef.current;
         apiRef.current = null;
-        try {
-          current?.executeCommand('hangup');
-        } catch {
-          /* ignore */
+        // Evitar hangup durante remounts espúrios enquanto a aba está em background.
+        const backgrounded =
+          typeof document !== 'undefined' && document.visibilityState === 'hidden';
+        if (!backgrounded) {
+          try {
+            current?.executeCommand('hangup');
+          } catch {
+            /* ignore */
+          }
         }
         try {
           current?.dispose();

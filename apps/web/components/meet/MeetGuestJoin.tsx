@@ -1,5 +1,6 @@
 'use client';
 
+import { fetchMeetJson } from '@/lib/meet/fetch-json';
 import { Suspense, useEffect, useState } from 'react';
 import { useParams, useRouter, useSearchParams } from 'next/navigation';
 import { useSession } from 'next-auth/react';
@@ -38,8 +39,9 @@ function GuestJoinContent() {
     let cancelled = false;
     (async () => {
       try {
-        const r = await fetch(`/api/meet/public/${encodeURIComponent(sessionKey)}`);
-        const d = (await r.json()) as { session?: PublicSession; error?: string };
+        const { res: r, data: d } = await fetchMeetJson<{ session?: PublicSession; error?: string }>(
+          `/api/meet/public/${encodeURIComponent(sessionKey)}`,
+        );
         if (!r.ok || !d.session?.meetingUrl) throw new Error(d.error || 'Reunião não encontrada');
         if (!cancelled) setRow(d.session);
       } catch (e) {

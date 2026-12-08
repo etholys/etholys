@@ -43,18 +43,18 @@ const nextConfig = {
   images: { unoptimized: true },
   transpilePackages: ['@excalidraw/excalidraw'],
   async headers() {
-    // Permite mic/câmara no iframe Meet (meet.etholys.com) embutido no Hub.
+    // Permite mic/câmara no iframe da sala (meet.etholys.com) embutido no Hub / convites.
+    const meetAvPolicy = {
+      key: 'Permissions-Policy',
+      value:
+        'camera=*, microphone=*, display-capture=*, autoplay=*, fullscreen=*, picture-in-picture=*',
+    };
     return [
-      {
-        source: '/hub/meet/:path*',
-        headers: [
-          {
-            key: 'Permissions-Policy',
-            value:
-              'camera=*, microphone=*, display-capture=*, autoplay=*, fullscreen=*, picture-in-picture=*',
-          },
-        ],
-      },
+      { source: '/hub/meet', headers: [meetAvPolicy] },
+      { source: '/hub/meet/:path*', headers: [meetAvPolicy] },
+      { source: '/meet/:path*', headers: [meetAvPolicy] },
+      { source: '/m/:path*', headers: [meetAvPolicy] },
+      { source: '/a/:path*', headers: [meetAvPolicy] },
     ];
   },
 };

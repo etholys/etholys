@@ -1,5 +1,6 @@
 'use client';
 
+import { fetchMeetJson, readResponseJson } from '@/lib/meet/fetch-json';
 import { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import {
@@ -161,7 +162,7 @@ export function MeetEventDetailPopup({
       const response = await fetch(
         `/api/meet/sessions/${session.id}?companyId=${encodeURIComponent(companyId)}`,
       );
-      const data = (await response.json()) as { session?: MeetEventDetail; error?: string };
+      const data = (await readResponseJson(response)) as { session?: MeetEventDetail; error?: string };
       if (!response.ok || !data.session) throw new Error(data.error || 'Error');
       setEditParticipants(data.session.participants ?? []);
       setProjectId(data.session.projectId || '');
@@ -238,7 +239,7 @@ export function MeetEventDetailPopup({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ companyId, emails: [email], locale }),
       });
-      const data = (await response.json()) as {
+      const data = (await readResponseJson(response)) as {
         error?: string;
         results?: { email: string; sent: boolean; error?: string }[];
       };
@@ -308,7 +309,7 @@ export function MeetEventDetailPopup({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const data = (await response.json()) as {
+      const data = (await readResponseJson(response)) as {
         session?: MeetEventDetail;
         error?: string;
         inviteResults?: { email: string; sent: boolean }[];
@@ -357,7 +358,7 @@ export function MeetEventDetailPopup({
           timeZone: timezone,
         }),
       });
-      const data = (await response.json()) as { error?: string; event?: { htmlLink?: string } };
+      const data = (await readResponseJson(response)) as { error?: string; event?: { htmlLink?: string } };
       if (!response.ok) throw new Error(data.error || 'Error');
       if (data.event?.htmlLink) {
         window.open(data.event.htmlLink, '_blank', 'noopener,noreferrer');
@@ -384,7 +385,7 @@ export function MeetEventDetailPopup({
         `/api/meet/sessions/${session.id}?companyId=${encodeURIComponent(companyId)}&scope=${scope}`,
         { method: 'DELETE' },
       );
-      const data = (await response.json()) as { error?: string };
+      const data = (await readResponseJson(response)) as { error?: string };
       if (!response.ok) throw new Error(data.error || 'Error');
       onDeleted(session.id);
     } catch (err) {
