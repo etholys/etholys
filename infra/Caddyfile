@@ -68,11 +68,9 @@ www.{$SITE_DOMAIN} {
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		X-Content-Type-Options nosniff
-		# Substituir o Permissions-Policy mínimo do nginx da sala (só interest-cohort)
+		# Sobrescrever o Permissions-Policy mínimo do nginx da sala (interest-cohort)
 		# para o iframe embutido no Hub poder pedir câmara / microfone / partilha.
-		-Permissions-Policy
-		Permissions-Policy "camera=*, microphone=*, display-capture=*, autoplay=*, fullscreen=*, picture-in-picture=*"
-		-Feature-Policy
-		Feature-Policy "camera *; microphone *; display-capture *; autoplay *; fullscreen *"
+		>Permissions-Policy "camera=*, microphone=*, display-capture=*, autoplay=*, fullscreen=*, picture-in-picture=*"
+		>Feature-Policy "camera *; microphone *; display-capture *; autoplay *; fullscreen *"
 	}
 }
