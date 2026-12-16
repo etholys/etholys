@@ -15,11 +15,12 @@ services:
     volumes:
       - ${COTURN_CONF_DIR:-/opt/jitsi-docker/coturn}/turnserver.conf:/etc/coturn/turnserver.conf:ro
       - ${COTURN_CONF_DIR:-/opt/jitsi-docker/coturn}/certs:/etc/coturn/certs:ro
+    # Image entrypoint runs turnserver; pass only conf path (avoid empty argv quirks).
     command:
       - -c
       - /etc/coturn/turnserver.conf
-      - -n
       - --log-file=stdout
+      - -n
     logging:
       driver: json-file
       options:

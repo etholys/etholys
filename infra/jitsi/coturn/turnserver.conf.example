@@ -5,7 +5,7 @@
 listening-port=3478
 tls-listening-port=5349
 fingerprint
-lt-cred-mech
+# Prosody XEP-0215 uses TURN REST (shared secret).
 use-auth-secret
 # static-auth-secret=REPLACE_ON_SERVER
 realm=meet.etholys.com
