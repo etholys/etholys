@@ -14,12 +14,25 @@ for c in jitsi-docker-web-1 jitsi-docker-prosody-1 jitsi-docker-jicofo-1 jitsi-d
   fi
 done
 
-if [ "${#need[@]}" -eq 0 ]; then
+# Coturn is optional but must stay up once enabled (institutional AV relay).
+coturn_needed=0
+if [ -f "${JITSI_DIR}/coturn.yml" ] && [ -f "${JITSI_DIR}/coturn/turnserver.conf" ]; then
+  if ! docker ps --format '{{.Names}}' | grep -qx 'jitsi-docker-coturn-1'; then
+    coturn_needed=1
+  fi
+fi
+
+if [ "${#need[@]}" -eq 0 ] && [ "${coturn_needed}" = "0" ]; then
   # Focus a correr mas sem health HTTP — ok; só reportamos se o compose faltar.
   exit 0
 fi
 
-echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) ${LOG_TAG} missing: ${need[*]}"
+if [ "${#need[@]}" -gt 0 ]; then
+  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) ${LOG_TAG} missing: ${need[*]}"
+fi
+if [ "${coturn_needed}" = "1" ]; then
+  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) ${LOG_TAG} missing: jitsi-docker-coturn-1"
+fi
 
 if [ ! -f "${JITSI_DIR}/docker-compose.yml" ]; then
   echo "${LOG_TAG} ERROR: ${JITSI_DIR}/docker-compose.yml not found" >&2
@@ -28,7 +41,12 @@ fi
 
 cd "${JITSI_DIR}"
 # Nomes de serviço compose (não os nomes dos contentores).
-docker compose up -d web prosody jicofo jvb
+if [ "${#need[@]}" -gt 0 ]; then
+  docker compose up -d web prosody jicofo jvb
+fi
+if [ "${coturn_needed}" = "1" ]; then
+  COTURN_CONF_DIR="${COTURN_CONF_DIR:-${JITSI_DIR}/coturn}" docker compose -f coturn.yml up -d
+fi
 
 sleep 4
 

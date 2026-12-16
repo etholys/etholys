@@ -23,6 +23,7 @@ Browser
 | **RAM** | Jitsi + app + Postgres: ideal **≥ 8 GB**. Em 4 GB use swap e *pare* o Jitsi quando não houver calls. |
 | **VPS separado** | Ideal a médio prazo (gravação Jibri). No piloto, mesmo Contabo é aceitável. |
 | **Cloudflare** | Em `meet`, preferir **DNS only (cinza)** se áudio/vídeo falhar com proxy laranja. |
+| **TURN/Coturn** | `scripts/enable-chorus-turn.sh` — relay 3478/5349 para redes que bloqueiam UDP 10000. |
 
 IP Contabo (exemplo): `84.247.187.155` — confirme no painel.
 
@@ -188,10 +189,29 @@ docker logs --tail 30 jitsi-docker-jicofo-1   # "Registered" + bridge added
 docker logs jitsi-docker-prosody-1 2>&1 | grep 'Authenticated as focus' | tail -3
 ```
 
-**TURN/Coturn** ainda não está neste piloto (não há `TURN_*` no `.env` do stack de vídeo): redes
-corporativas/institucionais que bloqueiam UDP 10000 podem entrar na sala mas falhar câmara/microfone
-(sintoma clássico: UI ok, media morta; ou áudio só num sentido). Abrir Coturn (3478/5349 + relay)
-com credenciais geradas no servidor — **sem inventar secrets no git** — é o próximo passo de infra.
+**TURN/Coturn** (media relay para redes institucionais): sem relay, redes que bloqueiam UDP 10000
+podem entrar na sala mas falhar câmara/microfone (UI ok, media morta; ou áudio só num sentido).
+
+No Contabo, gerar credenciais **só no servidor** e subir Coturn:
+
+```bash
+bash /opt/etholys/scripts/enable-chorus-turn.sh
+```
+
+O script escreve `TURN_*` / `STUN_*` / `TURNS_*` em `/opt/jitsi-docker/.env` (nunca no git),
+abre UFW (`3478/udp+tcp`, `5349/tcp` se houver certs Caddy de `meet.*`, relay `49152–49300/udp`),
+sobe `coturn` (`infra/jitsi/coturn.yml`, host network) e recria Prosody para publicar
+`external_services` (clientes recebem candidatos TURN via XMPP). Verificar:
+
+```bash
+ss -ulnp | grep 3478
+docker logs --tail 40 jitsi-docker-coturn-1
+docker exec jitsi-docker-prosody-1 grep -nE 'external_services|type = "turn' /config/prosody.cfg.lua | head -40
+curl -sfI https://meet.etholys.com/external_api.js | head -5
+```
+
+Instituições que ainda bloqueiem media devem libertar: **UDP/TCP 3478**, **TCP 5349** (TLS),
+**UDP 49152–49300** (relay), **UDP 10000** (media directa) e **TCP 443** para o domínio da sala.
 O Caddy em `meet.*` e o Hub enviam `Permissions-Policy` para câmara/microfone/display-capture; o
 cliente distingue erro de permissão vs rede e tenta desbloquear autoplay/`play()` após gesto (Hub +
 `custom-config.js`).

@@ -1,0 +1,38 @@
+# Example Coturn config for CHORUS media relay.
+# On the server, scripts/enable-chorus-turn.sh writes turnserver.conf with a real secret.
+# Never commit turnserver.conf with secrets.
+
+listening-port=3478
+tls-listening-port=5349
+fingerprint
+lt-cred-mech
+use-auth-secret
+# static-auth-secret=REPLACE_ON_SERVER
+realm=meet.etholys.com
+server-name=meet.etholys.com
+
+# Public + bind (host network). Replace with the Contabo public IP.
+external-ip=84.247.187.155
+listening-ip=0.0.0.0
+relay-ip=84.247.187.155
+
+# Narrow relay range — open the same UDP range in UFW / Contabo firewall.
+min-port=49152
+max-port=49300
+
+no-multicast-peers
+no-cli
+no-tlsv1
+no-tlsv1_1
+no-stdout-timestamps
+verbose
+
+# TURNS (TLS) — copy meet.* certs from Caddy (enable script does this).
+cert=/etc/coturn/certs/fullchain.pem
+pkey=/etc/coturn/certs/privkey.pem
+
+# Block loopback / link-local; allow relay to the public media-bridge IP.
+denied-peer-ip=0.0.0.0-0.255.255.255
+denied-peer-ip=127.0.0.0-127.255.255.255
+denied-peer-ip=169.254.0.0-169.254.255.255
+allowed-peer-ip=84.247.187.155

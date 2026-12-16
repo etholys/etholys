@@ -191,12 +191,12 @@ function chorusAvDeviceError(locale: string, raw?: string | null): string {
     return 'No se pudo usar la cámara o el micrófono en este dispositivo. Comprueba que estén conectados y libres.';
   }
   if (locale === 'pt') {
-    return 'Áudio/vídeo bloqueado pela rede ou pelo browser. Em instituições, peçam para libertar câmara/microfone e o domínio da sala; redes que cortam UDP precisam de relay (TURN).';
+    return 'Permite a câmara e o microfone no browser. Se já permitiste e continua a falhar, a firewall da instituição pode estar a bloquear o áudio/vídeo da sala.';
   }
   if (locale === 'en') {
-    return 'Audio/video blocked by the network or browser. At institutions, allow camera/microphone and the room domain; UDP-blocked networks need TURN relay.';
+    return 'Allow the camera and microphone in the browser. If you already allowed them and it still fails, the institutional firewall may be blocking room audio/video.';
   }
-  return 'Audio/vídeo bloqueado por la red o el navegador. En instituciones, permitan cámara/micrófono y el dominio de la sala; redes que cortan UDP necesitan relay (TURN).';
+  return 'Permite la cámara y el micrófono en el navegador. Si ya los permitiste y sigue fallando, el cortafuegos de la institución puede estar bloqueando el audio/vídeo de la sala.';
 }
 
 /** Carrega o script da API externa; falhas não ficam em cache (permite Actualizar / remount). */
