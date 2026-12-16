@@ -155,14 +155,32 @@ cd /opt/jitsi-docker && docker compose up -d
 ```
 
 Script de emergência OOM: `scripts/recuperar-servidor-oom.sh` (para contentores Jitsi e
-**volta a subir** `web` + `prosody` + `jicofo` + `jvb` — sem focus, todas as salas falham o join).
+**volta a subir** o núcleo via `scripts/ensure-chorus-core.sh` — sem focus, todas as salas
+falham o join). O ensure falha com exit ≠ 0 se o focus continuar em baixo.
+
+### Prevenção: cron do núcleo CHORUS
+
+`unless-stopped` reinicia contentores que crasham, mas recuperações OOM manuais já deixaram o
+focus parado. Instalar no Contabo (a cada 5 min; só age se faltar algum contentor):
+
+```bash
+chmod +x /opt/etholys/scripts/ensure-chorus-core.sh
+crontab -l 2>/dev/null | grep -q ensure-chorus-core || (
+  crontab -l 2>/dev/null
+  echo '*/5 * * * * /opt/etholys/scripts/ensure-chorus-core.sh >> /var/log/ensure-chorus-core.log 2>&1'
+) | crontab -
+```
 
 ### Sintoma: «Entrando a la sala…» / «no entró a tiempo» em *todas* as salas
 
 Isto é o timeout do Hub (`MeetConferenceFrame`, ~25s) quando o focus não está a correr.
 `external_api.js` e o websocket podem responder 200 e mesmo assim a sala nunca completa o join.
 
+A mensagem exacta «No fue posible cargar la sala de CHORUS» é falha a carregar
+`external_api.js` (ou falso positivo no remount) — distinto do timeout de join.
+
 ```bash
+bash /opt/etholys/scripts/ensure-chorus-core.sh
 cd /opt/jitsi-docker && docker compose ps -a
 # Tem de existir jitsi-docker-jicofo-1 Up
 docker compose up -d jicofo

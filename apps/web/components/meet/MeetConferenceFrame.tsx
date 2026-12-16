@@ -208,6 +208,7 @@ function loadExternalApi(origin: string, locale: string): Promise<void> {
   let settled = false;
   let resolveLoader!: () => void;
   let rejectLoader!: (error: Error) => void;
+  let attempt = 0;
 
   const thisLoader = new Promise<void>((resolve, reject) => {
     resolveLoader = () => resolve();
@@ -215,59 +216,121 @@ function loadExternalApi(origin: string, locale: string): Promise<void> {
   });
   externalApiLoader = thisLoader;
 
-  const ok = () => {
+  const succeed = () => {
     if (settled) return;
-    if (!window.JitsiMeetExternalAPI) {
-      fail();
-      return;
-    }
     settled = true;
     resolveLoader();
   };
-  const fail = () => {
+  const failFinal = () => {
     if (settled) return;
     settled = true;
     if (externalApiLoader === thisLoader) externalApiLoader = null;
     rejectLoader(new Error(failMsg));
   };
 
-  const existing = document.querySelector<HTMLScriptElement>(
-    `script[data-etholys-jitsi-api="${origin}"]`,
-  );
-  if (existing) {
-    if (window.JitsiMeetExternalAPI) {
-      ok();
-      return thisLoader;
-    }
-    // Script já no DOM: se o load já passou sem API, não esperar para sempre.
-    if (existing.dataset.etholysApiState === 'error') {
-      existing.remove();
-    } else if (existing.dataset.etholysApiState === 'loaded') {
-      fail();
-      return thisLoader;
-    } else {
-      existing.addEventListener('load', ok, { once: true });
-      existing.addEventListener('error', fail, { once: true });
-      window.setTimeout(fail, EXTERNAL_API_LOAD_TIMEOUT_MS);
-      return thisLoader;
-    }
-  }
+  const removeStaleScripts = () => {
+    document
+      .querySelectorAll<HTMLScriptElement>(`script[data-etholys-jitsi-api="${origin}"]`)
+      .forEach((node) => {
+        const state = node.dataset.etholysApiState;
+        // «loaded» sem global = resposta HTML/corrupt ou race — nunca falhar em falso no remount.
+        if (state === 'error' || (state === 'loaded' && !window.JitsiMeetExternalAPI)) {
+          node.remove();
+        }
+      });
+  };
 
-  const script = document.createElement('script');
-  script.src = `${origin}/external_api.js`;
-  script.async = true;
-  script.dataset.etholysJitsiApi = origin;
-  script.onload = () => {
-    script.dataset.etholysApiState = 'loaded';
-    ok();
+  const startAttempt = () => {
+    if (settled) return;
+    if (window.JitsiMeetExternalAPI) {
+      succeed();
+      return;
+    }
+    attempt += 1;
+    removeStaleScripts();
+
+    const existing = document.querySelector<HTMLScriptElement>(
+      `script[data-etholys-jitsi-api="${origin}"]`,
+    );
+    if (existing) {
+      const timer = window.setTimeout(() => {
+        if (settled) return;
+        if (window.JitsiMeetExternalAPI) {
+          succeed();
+          return;
+        }
+        existing.remove();
+        if (attempt < 2) startAttempt();
+        else failFinal();
+      }, EXTERNAL_API_LOAD_TIMEOUT_MS);
+      existing.addEventListener(
+        'load',
+        () => {
+          window.clearTimeout(timer);
+          if (window.JitsiMeetExternalAPI) {
+            existing.dataset.etholysApiState = 'loaded';
+            succeed();
+            return;
+          }
+          existing.dataset.etholysApiState = 'error';
+          existing.remove();
+          if (attempt < 2) startAttempt();
+          else failFinal();
+        },
+        { once: true },
+      );
+      existing.addEventListener(
+        'error',
+        () => {
+          window.clearTimeout(timer);
+          existing.remove();
+          if (attempt < 2) startAttempt();
+          else failFinal();
+        },
+        { once: true },
+      );
+      return;
+    }
+
+    const script = document.createElement('script');
+    script.src = `${origin}/external_api.js`;
+    script.async = true;
+    script.dataset.etholysJitsiApi = origin;
+    const timer = window.setTimeout(() => {
+      if (settled) return;
+      if (window.JitsiMeetExternalAPI) {
+        succeed();
+        return;
+      }
+      script.dataset.etholysApiState = 'error';
+      script.remove();
+      if (attempt < 2) startAttempt();
+      else failFinal();
+    }, EXTERNAL_API_LOAD_TIMEOUT_MS);
+    script.onload = () => {
+      window.clearTimeout(timer);
+      // Só marcar loaded quando o global existe — evita falso «No fue posible cargar…» no remount.
+      if (window.JitsiMeetExternalAPI) {
+        script.dataset.etholysApiState = 'loaded';
+        succeed();
+        return;
+      }
+      script.dataset.etholysApiState = 'error';
+      script.remove();
+      if (attempt < 2) startAttempt();
+      else failFinal();
+    };
+    script.onerror = () => {
+      window.clearTimeout(timer);
+      script.dataset.etholysApiState = 'error';
+      script.remove();
+      if (attempt < 2) startAttempt();
+      else failFinal();
+    };
+    document.head.appendChild(script);
   };
-  script.onerror = () => {
-    script.dataset.etholysApiState = 'error';
-    script.remove();
-    fail();
-  };
-  document.head.appendChild(script);
-  window.setTimeout(fail, EXTERNAL_API_LOAD_TIMEOUT_MS);
+
+  startAttempt();
   return thisLoader;
 }
 

@@ -43,18 +43,25 @@ fi
 
 # Sem o serviço de focus, TODAS as salas CHORUS ficam em "Entrando…" / timeout.
 # Nunca deixar o núcleo de vídeo parado após uma recuperação OOM.
-JITSI_DIR="${JITSI_DIR:-/opt/jitsi-docker}"
-if [ -f "${JITSI_DIR}/docker-compose.yml" ]; then
-  echo "=== Subir núcleo CHORUS (web + prosody + jicofo + jvb) ==="
-  (
-    cd "${JITSI_DIR}"
-    docker compose up -d web prosody jicofo jvb
-  ) || true
-  sleep 3
-  docker ps --filter name=jitsi-docker --format 'table {{.Names}}\t{{.Status}}' || true
-  if ! docker ps --format '{{.Names}}' | grep -qx 'jitsi-docker-jicofo-1'; then
-    echo "WARN: jitsi-docker-jicofo-1 nao esta a correr — salas CHORUS nao entram."
+ENSURE="${ENSURE_CHORUS:-/opt/etholys/scripts/ensure-chorus-core.sh}"
+if [ -x "$ENSURE" ]; then
+  echo "=== ensure-chorus-core (retry focus) ==="
+  bash "$ENSURE" || bash "$ENSURE" || echo "WARN: focus ainda em falta — correr: bash $ENSURE"
+else
+  JITSI_DIR="${JITSI_DIR:-/opt/jitsi-docker}"
+  if [ -f "${JITSI_DIR}/docker-compose.yml" ]; then
+    echo "=== Subir núcleo CHORUS (web + prosody + jicofo + jvb) ==="
+    (
+      cd "${JITSI_DIR}"
+      docker compose up -d web prosody jicofo jvb
+    ) || true
+    sleep 3
   fi
+fi
+docker ps --filter name=jitsi-docker --format 'table {{.Names}}\t{{.Status}}' || true
+if ! docker ps --format '{{.Names}}' | grep -qx 'jitsi-docker-jicofo-1'; then
+  echo "ERROR: jitsi-docker-jicofo-1 nao esta a correr — salas CHORUS nao entram."
+  exit 2
 fi
 
 echo "=== Memoria apos recuperacao ==="
