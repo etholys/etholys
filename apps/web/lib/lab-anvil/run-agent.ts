@@ -2,6 +2,7 @@ import { prisma } from '@/lib/prisma';
 import { llmGenerateContent, hasLlmApiKey } from '@/lib/llm-client';
 import { buildAnvilSystemPrompt } from './prompts';
 import { checkProjectPolicy } from './policy';
+import { applyArtifactsToSandbox, resolveArtifactsToApply } from './apply-artifacts';
 import type { LabAnvilAgentMeta, LabAnvilProjectContext } from './types';
 
 function extractJsonBlock(text: string): LabAnvilAgentMeta | null {
@@ -121,13 +122,27 @@ export async function runAnvilAgentTurn(opts: {
     const result = await llmGenerateContent({
       systemInstruction: system,
       userText,
-      temperature: 0.3,
-      maxOutputTokens: 8000,
+      temperature: 0.2,
+      maxOutputTokens: 16000,
     });
 
     const meta = extractJsonBlock(result.text) || {};
     if (policy.warnings.length) {
       meta.policyWarnings = [...(meta.policyWarnings || []), ...policy.warnings];
+    }
+
+    // Claude Code style: aplicar artefactos com content ao working copy automaticamente
+    const toApply = resolveArtifactsToApply(meta, result.text).filter(
+      (a) => typeof a.content === 'string' && a.content.length > 0,
+    );
+    if (toApply.length > 0) {
+      const applied = await applyArtifactsToSandbox({
+        projectId: project.id,
+        artifacts: toApply,
+        updatedById: opts.userId,
+      });
+      meta.appliedFiles = applied.written;
+      meta.applyErrors = applied.errors;
     }
 
     const msg = await prisma.labAnvilMessage.create({

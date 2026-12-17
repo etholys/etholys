@@ -3,7 +3,7 @@ export const dynamic = 'force-dynamic';
 import { NextResponse } from 'next/server';
 import { requireAnvilAccess, canAccessProject } from '@/lib/lab-anvil/access';
 import {
-  assertSandboxWorkspace,
+  assertWritableFileWorkspace,
   deleteProjectFile,
   listProjectFiles,
   readProjectFile,
@@ -25,10 +25,10 @@ export async function GET(req: Request, ctx: Ctx) {
   }
 
   try {
-    await assertSandboxWorkspace(id);
+    await assertWritableFileWorkspace(id);
   } catch (e) {
     return NextResponse.json(
-      { error: e instanceof Error ? e.message : 'Sandbox indisponível' },
+      { error: e instanceof Error ? e.message : 'Ficheiros indisponíveis' },
       { status: 400 },
     );
   }

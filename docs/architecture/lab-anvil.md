@@ -1,11 +1,11 @@
 # ETHOLYS Lab — ANVIL (agente de engenharia interno)
 
-**Status:** F0–F2 feito · F3 webhook Contabo/custom · ponte MUSE → ANVIL  
+**Status:** F0–F3 feito · **F4 MVP** (sync GitHub, PR, ship webhook) · ponte MUSE → ANVIL  
 **Versão:** 0.3  
 **Data:** 2026-08-07  
 **Público:** admin Etholys / agentes de IA  
 
-**Fonte de verdade** para o desenvolvedor de código interno (estilo Cursor/Abacus), exclusivo do Lab.  
+**Fonte de verdade** para o desenvolvedor de código interno (**estilo Claude Code** no browser: chat → aplica ficheiros → PR → Contabo), exclusivo do Lab.  
 **Entrada para agentes:** [AGENTS.md](../../AGENTS.md) → este ficheiro.
 
 ---
@@ -85,7 +85,7 @@ Campos-chave do projeto: `visibility`, `relation`, `workspaceKind`, `repoUrl`, `
 | **F1** | Chat por agente + system prompt com política + planos/artefactos | ✅ |
 | **F2** | Sandbox de ficheiros + preview URL estático | ✅ (MVP) |
 | **F3** | Deploy Contabo / custom por webhook | ✅ (MVP webhook) |
-| **F4** | Git branch/PR no monorepo Etholys | Pendente |
+| **F4** | Sync GitHub → working copy → branch + PR → webhook Contabo | ✅ MVP (dez/2026) |
 | **F5** | Extração assistida “para OSS” (sugerir API/pacote) | Pendente |
 
 ### F2 — APIs
@@ -104,6 +104,18 @@ Campos-chave do projeto: `visibility`, `relation`, `workspaceKind`, `repoUrl`, `
 
 `configJson.webhookUrl` (+ opcional `webhookSecret`) no target `contabo` / `custom` / `staging`.
 
+### F4 — Git + Contabo (browser)
+
+| Rota | Papel |
+|------|--------|
+| `POST /api/lab/anvil/projects/[id]/git/sync` | Puxa ficheiros do GitHub (`repoPath`, até ~120) para `LabAnvilFile` |
+| `POST /api/lab/anvil/projects/[id]/git/pr` | Branch + commit + **Pull Request** |
+| `POST /api/lab/anvil/projects/[id]/git/ship` | PR (opcional) + `ANVIL_CONTABO_DEPLOY_WEBHOOK` |
+
+Fluxo Etholys Core: projeto `etholys-core` (`workspaceKind=etholys_monorepo`, `repoPath=apps/web`) — chat/edita → PR → merge no GitHub → Ship ou deploy manual.
+
+Listener exemplo: `scripts/anvil-contabo-deploy-webhook.sh` (git reset `origin/main` + `deploy-forge-web.sh`).
+
 ### Ponte MUSE
 
 `POST /api/muse` com `action: implement` → `implementMuseSuggestionToAnvil` (brief no agente + sessão). Ver [lab-muse.md](./lab-muse.md).
@@ -116,7 +128,7 @@ Campos-chave do projeto: `visibility`, `relation`, `workspaceKind`, `repoUrl`, `
 apps/web/
   app/lab/anvil/           # UI
   app/api/lab/anvil/       # APIs
-  lib/lab-anvil/           # access, policy, prompts, agent, sandbox-fs, preview
+  lib/lab-anvil/           # access, policy, agent, sandbox-fs, github, git-sync, preview, deploy
   lib/muse/implement-to-anvil.ts
   prisma/schema.prisma     # LabAnvil*
   prisma/migrations/manual_lab_anvil.sql
@@ -129,7 +141,11 @@ apps/web/
 ## 7. Env
 
 ```
-ETHOLYS_PLATFORM_ADMIN_EMAILS="tiago@…,outro@…"
+ETHOLYS_PLATFORM_ADMIN_EMAILS=etholys@gmail.com
+ANVIL_GITHUB_TOKEN=ghp_...
+ANVIL_DEFAULT_REPO_URL=https://github.com/etholys/etholys
+ANVIL_CONTABO_DEPLOY_WEBHOOK=http://127.0.0.1:9876/anvil/deploy
+ANVIL_CONTABO_DEPLOY_SECRET=...
 ```
 
-(única allowlist de system admin / owners Lab+ANVIL)
+(owners Lab+ANVIL = allowlist system admin; F4 precisa do token GitHub e webhook Contabo)

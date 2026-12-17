@@ -7,3 +7,5 @@ export * from './run-agent';
 export * from './sandbox-fs';
 export * from './apply-artifacts';
 export * from './preview';
+export * from './github';
+export * from './git-sync';

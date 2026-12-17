@@ -16,7 +16,16 @@ import {
   FolderTree,
   FileCode2,
   ExternalLink,
+  GitBranch,
 } from 'lucide-react';
+
+function isFileWorkspace(kind: string | undefined): boolean {
+  return kind === 'sandbox' || kind === 'etholys_monorepo' || kind === 'external_repo';
+}
+
+function isGitWorkspace(kind: string | undefined): boolean {
+  return kind === 'etholys_monorepo' || kind === 'external_repo';
+}
 
 type DeployTarget = {
   id: string;
@@ -36,8 +45,11 @@ type Message = {
     artifacts?: Array<{ path: string; summary: string; language?: string; content?: string }>;
     policyWarnings?: string[];
     suggestedDeployKind?: string;
+    suggestedGitAction?: string;
     reuseDecision?: string;
     blockedReasons?: string[];
+    appliedFiles?: Array<{ path: string; size: number }>;
+    applyErrors?: Array<{ path: string; error: string }>;
   } | null;
   createdAt: string;
 };
@@ -67,8 +79,26 @@ type Project = {
   relation: string;
   workspaceKind: string;
   repoUrl?: string | null;
+  repoPath?: string | null;
+  defaultBranch?: string;
   allowedReuse?: string[];
-  agent?: { id: string; status: string; systemPromptExtra?: string | null } | null;
+  agent?: {
+    id: string;
+    status: string;
+    systemPromptExtra?: string | null;
+    memoryJson?: {
+      lastGit?: {
+        at?: string;
+        branch?: string;
+        prUrl?: string;
+        prNumber?: number;
+        commitSha?: string;
+        repo?: string;
+        files?: number;
+      };
+      lastDeploy?: { at?: string; status?: number; branch?: string; prUrl?: string | null };
+    } | null;
+  } | null;
   deployTargets: DeployTarget[];
   members: Array<{ id: string; email: string; role: string; status: string }>;
   sessions: Session[];
@@ -85,7 +115,9 @@ export default function AnvilProjectPage() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
-  const [tab, setTab] = useState<'chat' | 'files' | 'deploy' | 'members' | 'settings'>('chat');
+  const [tab, setTab] = useState<'chat' | 'files' | 'git' | 'deploy' | 'members' | 'settings'>('chat');
+  const [gitBusy, setGitBusy] = useState<'sync' | 'pr' | 'ship' | null>(null);
+  const [prTitle, setPrTitle] = useState('');
   const [memberEmail, setMemberEmail] = useState('');
   const [newTarget, setNewTarget] = useState({ kind: 'contabo', label: 'Contabo prod' });
   const [error, setError] = useState('');
@@ -282,10 +314,76 @@ export default function AnvilProjectPage() {
   }, [loadProject]);
 
   useEffect(() => {
-    if (tab === 'files' && project?.workspaceKind === 'sandbox') {
+    if (tab === 'files' && project && isFileWorkspace(project.workspaceKind)) {
       loadFiles();
     }
-  }, [tab, project?.workspaceKind, loadFiles]);
+  }, [tab, project?.workspaceKind, project, loadFiles]);
+
+  const syncFromGithub = async () => {
+    setGitBusy('sync');
+    setError('');
+    try {
+      const res = await fetch(`/api/lab/anvil/projects/${projectId}/git/sync`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error || 'Erro no sync');
+        return;
+      }
+      await loadProject();
+      await loadFiles();
+      setTab('files');
+    } finally {
+      setGitBusy(null);
+    }
+  };
+
+  const openGithubPr = async () => {
+    setGitBusy('pr');
+    setError('');
+    try {
+      const res = await fetch(`/api/lab/anvil/projects/${projectId}/git/pr`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: prTitle.trim() || undefined }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error || 'Erro ao criar PR');
+        return;
+      }
+      await loadProject();
+    } finally {
+      setGitBusy(null);
+    }
+  };
+
+  const shipToContabo = async (withPr: boolean) => {
+    setGitBusy('ship');
+    setError('');
+    try {
+      const res = await fetch(`/api/lab/anvil/projects/${projectId}/git/ship`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          createPr: withPr,
+          skipPr: !withPr,
+          title: prTitle.trim() || undefined,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error || 'Erro no ship');
+        return;
+      }
+      await loadProject();
+    } finally {
+      setGitBusy(null);
+    }
+  };
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -467,6 +565,9 @@ export default function AnvilProjectPage() {
           [
             ['chat', t('Chat', 'Chat', 'Chat')],
             ['files', t('Archivos', 'Ficheiros', 'Files')],
+            ...(isGitWorkspace(project.workspaceKind)
+              ? ([['git', 'GitHub']] as const)
+              : []),
             ['deploy', t('Deploy', 'Deploy', 'Deploy')],
             ['members', t('Miembros', 'Membros', 'Members')],
             ['settings', t('Política', 'Política', 'Policy')],
@@ -513,13 +614,22 @@ export default function AnvilProjectPage() {
           <div className="bg-slate-900 rounded-2xl border border-slate-800 flex flex-col min-h-[60vh] max-h-[75vh]">
             <div className="flex-1 overflow-y-auto p-4 space-y-4">
               {messages.length === 0 && (
-                <p className="text-sm text-slate-500 text-center py-12">
-                  {t(
-                    'Describe lo que quieres construir o cambiar. El agente respeta la política de este proyecto.',
-                    'Descreve o que queres construir ou alterar. O agente respeita a política deste projeto.',
-                    'Describe what you want to build or change. The agent respects this project policy.',
-                  )}
-                </p>
+                <div className="text-sm text-slate-500 text-center py-12 px-4 space-y-2">
+                  <p className="text-amber-200/90 font-medium">
+                    {t(
+                      'ANVIL · agente de programación (estilo Claude Code)',
+                      'ANVIL · agente de programação (estilo Claude Code)',
+                      'ANVIL · programming agent (Claude Code style)',
+                    )}
+                  </p>
+                  <p>
+                    {t(
+                      'Pide un cambio. El agente planifica, escribe archivos y los aplica al working copy. Luego: GitHub → PR → Ship.',
+                      'Pede uma mudança. O agente planeia, escreve ficheiros e aplica-os ao working copy. Depois: GitHub → PR → Ship.',
+                      'Ask for a change. The agent plans, writes files, and applies them to the working copy. Then: GitHub → PR → Ship.',
+                    )}
+                  </p>
+                </div>
               )}
               {messages.map((m) => (
                 <div
@@ -536,7 +646,7 @@ export default function AnvilProjectPage() {
                     <div className="mt-3 pt-3 border-t border-slate-700/50 space-y-1">
                       <div className="flex items-center justify-between gap-2">
                         <div className="text-[10px] uppercase text-amber-400/80">Artifacts</div>
-                        {project.workspaceKind === 'sandbox' &&
+                        {isFileWorkspace(project.workspaceKind) &&
                           m.metaJson.artifacts.some((a) => a.content) && (
                             <button
                               type="button"
@@ -546,7 +656,11 @@ export default function AnvilProjectPage() {
                             >
                               {applyingMsgId === m.id
                                 ? '…'
-                                : t('Aplicar al sandbox', 'Aplicar ao sandbox', 'Apply to sandbox')}
+                                : t(
+                                    'Aplicar a working copy',
+                                    'Aplicar ao working copy',
+                                    'Apply to working copy',
+                                  )}
                             </button>
                           )}
                       </div>
@@ -558,6 +672,12 @@ export default function AnvilProjectPage() {
                           ) : null}
                         </div>
                       ))}
+                      {m.metaJson.appliedFiles && m.metaJson.appliedFiles.length > 0 && (
+                        <p className="text-[11px] text-emerald-400/90 pt-1">
+                          {t('Aplicado automáticamente:', 'Aplicado automaticamente:', 'Auto-applied:')}{' '}
+                          {m.metaJson.appliedFiles.map((f) => f.path).join(', ')}
+                        </p>
+                      )}
                     </div>
                   )}
                   {m.metaJson?.suggestedDeployKind && (
@@ -608,12 +728,12 @@ export default function AnvilProjectPage() {
 
       {tab === 'files' && (
         <div className="bg-slate-900 rounded-2xl border border-slate-800 p-4 space-y-4">
-          {project.workspaceKind !== 'sandbox' ? (
+          {!isFileWorkspace(project.workspaceKind) ? (
             <p className="text-sm text-slate-400">
               {t(
-                'El sandbox de archivos es para workspaceKind=sandbox. Monorepo llega en F4 (git/PR).',
-                'O sandbox de ficheiros é para workspaceKind=sandbox. Monorepo chega em F4 (git/PR).',
-                'File sandbox is for workspaceKind=sandbox. Monorepo comes in F4 (git/PR).',
+                'Este proyecto no tiene working copy de archivos.',
+                'Este projeto não tem working copy de ficheiros.',
+                'This project has no file working copy.',
               )}
             </p>
           ) : (
@@ -621,31 +741,60 @@ export default function AnvilProjectPage() {
               <div className="flex items-center justify-between gap-3 flex-wrap">
                 <h3 className="font-semibold text-white flex items-center gap-2">
                   <FolderTree className="w-4 h-4 text-amber-400" />
-                  Sandbox
+                  {isGitWorkspace(project.workspaceKind)
+                    ? t('Working copy (Git)', 'Working copy (Git)', 'Working copy (Git)')
+                    : 'Sandbox'}
                 </h3>
                 <div className="flex gap-2 flex-wrap">
-                  <button
-                    type="button"
-                    onClick={buildPreview}
-                    disabled={buildingPreview || files.length === 0}
-                    className="flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-lg bg-amber-600 text-white hover:bg-amber-500 disabled:opacity-50"
-                  >
-                    {buildingPreview ? <Loader2 className="w-3 h-3 animate-spin" /> : <Rocket className="w-3 h-3" />}
-                    {t('Build preview', 'Build preview', 'Build preview')}
-                  </button>
-                  {previewUrl && (
-                    <a
-                      href={previewUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-lg border border-amber-500/30 text-amber-300 hover:bg-amber-500/10"
+                  {project.workspaceKind === 'sandbox' && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={buildPreview}
+                        disabled={buildingPreview || files.length === 0}
+                        className="flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-lg bg-amber-600 text-white hover:bg-amber-500 disabled:opacity-50"
+                      >
+                        {buildingPreview ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <Rocket className="w-3 h-3" />
+                        )}
+                        {t('Build preview', 'Build preview', 'Build preview')}
+                      </button>
+                      {previewUrl && (
+                        <a
+                          href={previewUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-lg border border-amber-500/30 text-amber-300 hover:bg-amber-500/10"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                          Open
+                        </a>
+                      )}
+                    </>
+                  )}
+                  {isGitWorkspace(project.workspaceKind) && (
+                    <button
+                      type="button"
+                      onClick={() => setTab('git')}
+                      className="flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-lg border border-slate-600 text-slate-300 hover:bg-slate-800"
                     >
-                      <ExternalLink className="w-3 h-3" />
-                      Open
-                    </a>
+                      <GitBranch className="w-3 h-3" />
+                      GitHub
+                    </button>
                   )}
                 </div>
               </div>
+              {isGitWorkspace(project.workspaceKind) && files.length === 0 && (
+                <p className="text-xs text-amber-200/80 bg-amber-500/10 border border-amber-500/20 rounded-lg px-3 py-2">
+                  {t(
+                    'Sincroniza desde GitHub en la pestaña GitHub (hasta ~120 archivos bajo repoPath).',
+                    'Sincroniza do GitHub no separador GitHub (até ~120 ficheiros sob repoPath).',
+                    'Sync from GitHub on the GitHub tab (up to ~120 files under repoPath).',
+                  )}
+                </p>
+              )}
               <div className="flex gap-2">
                 <input
                   value={newFilePath}
@@ -734,6 +883,100 @@ export default function AnvilProjectPage() {
                 </div>
               </div>
             </>
+          )}
+        </div>
+      )}
+
+      {tab === 'git' && isGitWorkspace(project.workspaceKind) && (
+        <div className="bg-slate-900 rounded-2xl border border-slate-800 p-6 space-y-5">
+          <h3 className="font-semibold text-white flex items-center gap-2">
+            <GitBranch className="w-4 h-4 text-amber-400" />
+            GitHub + Contabo
+          </h3>
+          <p className="text-sm text-slate-400">
+            {t(
+              '1) Sync → 2) edita en Ficheiros o chat → 3) PR → 4) Ship (webhook Contabo). Repo:',
+              '1) Sync → 2) edita em Ficheiros ou chat → 3) PR → 4) Ship (webhook Contabo). Repo:',
+              '1) Sync → 2) edit in Files or chat → 3) PR → 4) Ship (Contabo webhook). Repo:',
+            )}{' '}
+            <span className="font-mono text-amber-300/90">{project.repoUrl || '—'}</span>
+            {project.repoPath ? (
+              <span className="text-slate-500"> · path: {project.repoPath}</span>
+            ) : null}
+          </p>
+
+          {project.agent?.memoryJson?.lastGit?.prUrl && (
+            <div className="text-sm bg-slate-800/60 rounded-xl px-4 py-3 border border-slate-700">
+              <p className="text-slate-300">
+                {t('Última PR', 'Última PR', 'Last PR')}:{' '}
+                <a
+                  href={project.agent.memoryJson.lastGit.prUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-amber-400 hover:underline"
+                >
+                  #{project.agent.memoryJson.lastGit.prNumber ?? '—'}
+                </a>
+                {project.agent.memoryJson.lastGit.branch && (
+                  <span className="text-slate-500 ml-2 font-mono text-xs">
+                    {project.agent.memoryJson.lastGit.branch}
+                  </span>
+                )}
+              </p>
+            </div>
+          )}
+
+          <input
+            value={prTitle}
+            onChange={(e) => setPrTitle(e.target.value)}
+            placeholder={t('Título do commit / PR (opcional)', 'Título do commit / PR (opcional)', 'Commit / PR title (optional)')}
+            className="w-full px-3 py-2 bg-slate-800 border border-slate-700 rounded-lg text-sm text-white"
+          />
+
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={syncFromGithub}
+              disabled={gitBusy !== null}
+              className="px-4 py-2 text-sm rounded-lg bg-slate-700 text-white hover:bg-slate-600 disabled:opacity-50"
+            >
+              {gitBusy === 'sync' ? '…' : t('Sync desde GitHub', 'Sync do GitHub', 'Sync from GitHub')}
+            </button>
+            {isOwner && (
+              <>
+                <button
+                  type="button"
+                  onClick={openGithubPr}
+                  disabled={gitBusy !== null}
+                  className="px-4 py-2 text-sm rounded-lg bg-amber-600 text-white hover:bg-amber-500 disabled:opacity-50"
+                >
+                  {gitBusy === 'pr' ? '…' : t('Abrir PR', 'Abrir PR', 'Open PR')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => shipToContabo(true)}
+                  disabled={gitBusy !== null}
+                  className="px-4 py-2 text-sm rounded-lg bg-emerald-700 text-white hover:bg-emerald-600 disabled:opacity-50"
+                >
+                  {gitBusy === 'ship' ? '…' : t('Ship (PR + deploy)', 'Ship (PR + deploy)', 'Ship (PR + deploy)')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => shipToContabo(false)}
+                  disabled={gitBusy !== null}
+                  className="px-4 py-2 text-sm rounded-lg border border-slate-600 text-slate-300 hover:bg-slate-800 disabled:opacity-50"
+                >
+                  {t('Só deploy main', 'Só deploy main', 'Deploy main only')}
+                </button>
+              </>
+            )}
+          </div>
+
+          {project.agent?.memoryJson?.lastDeploy?.at && (
+            <p className="text-xs text-slate-500">
+              {t('Último deploy webhook', 'Último deploy webhook', 'Last deploy webhook')}:{' '}
+              {new Date(project.agent.memoryJson.lastDeploy.at).toLocaleString()}
+            </p>
           )}
         </div>
       )}

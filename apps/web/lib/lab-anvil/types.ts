@@ -41,5 +41,10 @@ export type LabAnvilAgentMeta = {
   artifacts?: Array<{ path: string; summary: string; language?: string; content?: string }>;
   policyWarnings?: string[];
   suggestedDeployKind?: LabAnvilDeployKind;
+  /** Próximo passo Git sugerido (estilo Claude Code → ship). */
+  suggestedGitAction?: 'sync' | 'pr' | 'ship' | 'none';
   reuseDecision?: 'api' | 'oss_package' | 'reimplement' | 'etholys_internal' | 'none';
+  /** Preenchido quando o Lab aplica artefactos automaticamente. */
+  appliedFiles?: Array<{ path: string; size: number }>;
+  applyErrors?: Array<{ path: string; error: string }>;
 };

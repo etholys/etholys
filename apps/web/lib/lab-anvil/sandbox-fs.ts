@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
 import { prisma } from '@/lib/prisma';
+import { isBlockedRepoPath } from './github';
 
 const MAX_PATH_LEN = 512;
 const MAX_TEXT_BYTES = 1_500_000; // ~1.5MB texto por ficheiro no DB
-const FORBIDDEN_PREFIXES = [
+const FORBIDDEN_SANDBOX_PREFIXES = [
   'apps/web/',
   'apps/',
   'node_modules/',
@@ -12,8 +13,7 @@ const FORBIDDEN_PREFIXES = [
   'prisma/',
 ];
 
-/** Normaliza path relativo do sandbox; rejeita traversal e monorepo. */
-export function normalizeSandboxPath(raw: string): string {
+function splitSafePath(raw: string): string {
   const trimmed = String(raw || '')
     .replace(/\\/g, '/')
     .replace(/^\/+/, '')
@@ -21,18 +21,30 @@ export function normalizeSandboxPath(raw: string): string {
   if (!trimmed) throw new Error('Path vazio');
   if (trimmed.length > MAX_PATH_LEN) throw new Error('Path demasiado longo');
   if (trimmed.includes('\0')) throw new Error('Path inválido');
-
   const parts = trimmed.split('/').filter(Boolean);
   if (parts.some((p) => p === '..' || p === '.')) {
     throw new Error('Path com traversal não permitido');
   }
+  return parts.join('/');
+}
 
-  const path = parts.join('/');
+/** Normaliza path relativo do sandbox; rejeita traversal e monorepo. */
+export function normalizeSandboxPath(raw: string): string {
+  const path = splitSafePath(raw);
   const lower = path.toLowerCase();
-  for (const bad of FORBIDDEN_PREFIXES) {
+  for (const bad of FORBIDDEN_SANDBOX_PREFIXES) {
     if (lower === bad.replace(/\/$/, '') || lower.startsWith(bad.toLowerCase())) {
       throw new Error(`Path bloqueado no sandbox: ${path}`);
     }
+  }
+  return path;
+}
+
+/** Paths do repo Git (monorepo / external). */
+export function normalizeRepoWorkspacePath(raw: string): string {
+  const path = splitSafePath(raw);
+  if (isBlockedRepoPath(path)) {
+    throw new Error(`Path bloqueado: ${path}`);
   }
   return path;
 }
@@ -71,10 +83,30 @@ export async function assertSandboxWorkspace(projectId: string) {
   }
   if (project.workspaceKind !== 'sandbox') {
     throw new Error(
-      `Sandbox de ficheiros só para workspaceKind=sandbox (actual: ${project.workspaceKind}). Monorepo = F4.`,
+      `Sandbox de ficheiros só para workspaceKind=sandbox (actual: ${project.workspaceKind}). Usa Sync Git (F4) no monorepo.`,
     );
   }
   return project;
+}
+
+/** Sandbox OU working copy Git (etholys_monorepo / external_repo). */
+export async function assertWritableFileWorkspace(projectId: string) {
+  const project = await prisma.labAnvilProject.findUnique({
+    where: { id: projectId },
+    select: { id: true, workspaceKind: true, visibility: true, status: true },
+  });
+  if (!project || project.status === 'archived') {
+    throw new Error('Projeto não encontrado');
+  }
+  if (!['sandbox', 'etholys_monorepo', 'external_repo'].includes(project.workspaceKind)) {
+    throw new Error(`Workspace sem ficheiros editáveis: ${project.workspaceKind}`);
+  }
+  return project;
+}
+
+function normalizePathForKind(workspaceKind: string, raw: string): string {
+  if (workspaceKind === 'sandbox') return normalizeSandboxPath(raw);
+  return normalizeRepoWorkspacePath(raw);
 }
 
 export async function listProjectFiles(projectId: string) {
@@ -94,7 +126,8 @@ export async function listProjectFiles(projectId: string) {
 }
 
 export async function readProjectFile(projectId: string, rawPath: string) {
-  const path = normalizeSandboxPath(rawPath);
+  const project = await assertWritableFileWorkspace(projectId);
+  const path = normalizePathForKind(project.workspaceKind, rawPath);
   const file = await prisma.labAnvilFile.findUnique({
     where: { projectId_path: { projectId, path } },
   });
@@ -108,8 +141,8 @@ export async function writeProjectFile(opts: {
   content: string;
   updatedById?: string;
 }) {
-  await assertSandboxWorkspace(opts.projectId);
-  const path = normalizeSandboxPath(opts.path);
+  const project = await assertWritableFileWorkspace(opts.projectId);
+  const path = normalizePathForKind(project.workspaceKind, opts.path);
   const content = opts.content ?? '';
   const byteLen = Buffer.byteLength(content, 'utf8');
   if (byteLen > MAX_TEXT_BYTES) {
@@ -142,8 +175,8 @@ export async function writeProjectFile(opts: {
 }
 
 export async function deleteProjectFile(projectId: string, rawPath: string) {
-  await assertSandboxWorkspace(projectId);
-  const path = normalizeSandboxPath(rawPath);
+  const project = await assertWritableFileWorkspace(projectId);
+  const path = normalizePathForKind(project.workspaceKind, rawPath);
   await prisma.labAnvilFile.deleteMany({ where: { projectId, path } });
   return { path };
 }

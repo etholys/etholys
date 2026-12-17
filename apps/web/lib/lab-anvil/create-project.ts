@@ -5,6 +5,7 @@ import type {
   LabAnvilVisibility,
   LabAnvilWorkspaceKind,
 } from './types';
+import { defaultEtholysRepoUrl } from './github';
 
 function slugify(input: string): string {
   return input
@@ -53,6 +54,12 @@ export async function createAnvilProject(input: CreateAnvilProjectInput) {
   const existing = await prisma.labAnvilProject.findUnique({ where: { slug } });
   if (existing) slug = `${slug}-${Date.now().toString(36)}`;
 
+  const repoUrl =
+    input.repoUrl?.trim() ||
+    (workspaceKind === 'etholys_monorepo' || relation === 'etholys_core'
+      ? defaultEtholysRepoUrl()
+      : null);
+
   const project = await prisma.labAnvilProject.create({
     data: {
       slug,
@@ -61,8 +68,8 @@ export async function createAnvilProject(input: CreateAnvilProjectInput) {
       visibility,
       relation,
       workspaceKind,
-      repoUrl: input.repoUrl?.trim() || null,
-      repoPath: input.repoPath?.trim() || null,
+      repoUrl,
+      repoPath: input.repoPath?.trim() || (workspaceKind === 'etholys_monorepo' ? 'apps/web' : null),
       defaultBranch: input.defaultBranch?.trim() || 'main',
       allowedReuse: input.allowedReuse || [],
       parentProjectId: input.parentProjectId || null,
@@ -109,16 +116,32 @@ export async function ensureEtholysCoreProject(createdById: string, email: strin
     where: { slug: 'etholys-core' },
     include: { agent: true, deployTargets: true },
   });
-  if (existing) return existing;
+  if (existing) {
+    if (!existing.repoUrl?.trim() || existing.workspaceKind !== 'etholys_monorepo') {
+      return prisma.labAnvilProject.update({
+        where: { id: existing.id },
+        data: {
+          workspaceKind: 'etholys_monorepo',
+          relation: 'etholys_core',
+          repoUrl: defaultEtholysRepoUrl(),
+          repoPath: existing.repoPath?.trim() || 'apps/web',
+          defaultBranch: existing.defaultBranch || 'main',
+        },
+        include: { agent: true, deployTargets: true },
+      });
+    }
+    return existing;
+  }
 
   return createAnvilProject({
     name: 'Etholys Core',
     description:
-      'Monorepo Etholys (ATLAS, SIEP, FORGE, Meet, Lab…). Agente com contexto interno para consistência e reuso.',
+      'Monorepo Etholys (ATLAS, SIEP, FORGE, Meet, Lab…). Sync GitHub → edita no Lab → PR → Contabo.',
     visibility: 'private',
     relation: 'etholys_core',
     workspaceKind: 'etholys_monorepo',
-    repoPath: '.',
+    repoUrl: defaultEtholysRepoUrl(),
+    repoPath: 'apps/web',
     defaultBranch: 'main',
     allowedReuse: [],
     createdById,
