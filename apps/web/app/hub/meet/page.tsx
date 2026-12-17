@@ -918,6 +918,13 @@ function MeetHubContent() {
               <Link2 className="mr-1.5 inline h-4 w-4" />
               {t('Agenda pública', 'Agenda pública', 'Public agenda')}
             </Link>
+            <Link
+              href={companyId ? `/hub/meet/contacts?companyId=${encodeURIComponent(companyId)}` : '/hub/meet/contacts'}
+              className="rounded-lg px-3 py-2 text-sm font-medium text-slate-600 hover:text-teal-800"
+            >
+              <Users className="mr-1.5 inline h-4 w-4" />
+              {t('Contactos', 'Contactos', 'Contacts')}
+            </Link>
           </div>
           <div className="flex flex-wrap items-center gap-2 text-xs">
             {connections?.google.ready ? (

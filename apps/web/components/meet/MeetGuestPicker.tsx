@@ -1,8 +1,9 @@
 'use client';
 
+import Link from 'next/link';
 import { fetchMeetJson } from '@/lib/meet/fetch-json';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Loader2, UserPlus, X } from 'lucide-react';
+import { Check, Loader2, Pencil, UserPlus, X } from 'lucide-react';
 
 export type MeetGuestSuggestion = {
   id: string | null;
@@ -17,6 +18,8 @@ type Props = {
   emails: string[];
   onChange: (emails: string[]) => void;
   placeholder?: string;
+  /** Show link to /hub/meet/contacts under the picker (default true). */
+  showManageLink?: boolean;
 };
 
 function nameFromEmail(email: string): string {
@@ -34,7 +37,14 @@ function looksLikeEmail(value: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim().toLowerCase());
 }
 
-export function MeetGuestPicker({ locale, companyId, emails, onChange, placeholder }: Props) {
+export function MeetGuestPicker({
+  locale,
+  companyId,
+  emails,
+  onChange,
+  placeholder,
+  showManageLink = true,
+}: Props) {
   const t = (pt: string, es: string, en: string) => (locale === 'pt' ? pt : locale === 'es' ? es : en);
   const [query, setQuery] = useState('');
   const [open, setOpen] = useState(false);
@@ -43,8 +53,12 @@ export function MeetGuestPicker({ locale, companyId, emails, onChange, placehold
   const [pendingSave, setPendingSave] = useState<{ email: string; name: string } | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [editingEmail, setEditingEmail] = useState<string | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editSaving, setEditSaving] = useState(false);
   const boxRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const editInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!companyId) return;
@@ -76,6 +90,10 @@ export function MeetGuestPicker({ locale, companyId, emails, onChange, placehold
     return () => document.removeEventListener('mousedown', onDoc);
   }, []);
 
+  useEffect(() => {
+    if (editingEmail) editInputRef.current?.focus();
+  }, [editingEmail]);
+
   const selected = useMemo(
     () => new Set(emails.map((e) => e.trim().toLowerCase()).filter(Boolean)),
     [emails],
@@ -97,6 +115,10 @@ export function MeetGuestPicker({ locale, companyId, emails, onChange, placehold
   const typedEmail = query.trim().toLowerCase();
   const canUseTyped = looksLikeEmail(typedEmail) && !selected.has(typedEmail);
 
+  const contactsHref = companyId
+    ? `/hub/meet/contacts?companyId=${encodeURIComponent(companyId)}`
+    : '/hub/meet/contacts';
+
   async function persistContact(email: string, name: string) {
     if (!companyId) return false;
     const { res: r, data: d } = await fetchMeetJson<{ contact?: MeetGuestSuggestion }>(
@@ -113,6 +135,39 @@ export function MeetGuestPicker({ locale, companyId, emails, onChange, placehold
       return [d.contact!, ...without];
     });
     return true;
+  }
+
+  function labelFor(email: string) {
+    const known = suggestions.find((row) => row.email.toLowerCase() === email.toLowerCase());
+    return known?.name || nameFromEmail(email);
+  }
+
+  function startEditTag(email: string) {
+    setEditingEmail(email);
+    setEditName(labelFor(email));
+    setOpen(false);
+    setPendingSave(null);
+  }
+
+  function cancelEditTag() {
+    setEditingEmail(null);
+    setEditName('');
+  }
+
+  async function saveEditTag() {
+    if (!editingEmail) return;
+    const name = editName.trim();
+    if (!name) return;
+    setEditSaving(true);
+    try {
+      const ok = await persistContact(editingEmail, name);
+      if (ok) {
+        setSavedNotice(name);
+        cancelEditTag();
+      }
+    } finally {
+      setEditSaving(false);
+    }
   }
 
   function addEmail(email: string, name?: string, source?: MeetGuestSuggestion['source']) {
@@ -147,6 +202,7 @@ export function MeetGuestPicker({ locale, companyId, emails, onChange, placehold
   function removeEmail(email: string) {
     onChange(emails.filter((row) => row !== email));
     if (pendingSave?.email === email) setPendingSave(null);
+    if (editingEmail === email) cancelEditTag();
   }
 
   function commitTypedOrFirst() {
@@ -190,6 +246,7 @@ export function MeetGuestPicker({ locale, companyId, emails, onChange, placehold
       ref={boxRef}
       className="relative"
       onKeyDown={(event) => {
+        if (editingEmail) return;
         if (event.key !== 'Enter' && event.key !== ',' && event.key !== ';') return;
         event.preventDefault();
         event.stopPropagation();
@@ -198,19 +255,84 @@ export function MeetGuestPicker({ locale, companyId, emails, onChange, placehold
     >
       <div
         className="etholys-meet-light flex min-h-[5.5rem] flex-wrap content-start gap-1.5 rounded-lg border border-slate-200 bg-white px-2 py-2 focus-within:ring-2 focus-within:ring-sky-500"
-        onClick={() => inputRef.current?.focus()}
+        onClick={() => {
+          if (!editingEmail) inputRef.current?.focus();
+        }}
       >
         {emails.map((email) => {
           const known = suggestions.find((row) => row.email.toLowerCase() === email);
+          const display = known?.name || email;
+          if (editingEmail === email) {
+            return (
+              <span
+                key={email}
+                className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-full bg-sky-100 px-2 py-1 text-xs text-sky-900 ring-1 ring-sky-300"
+                onClick={(event) => event.stopPropagation()}
+              >
+                <input
+                  ref={editInputRef}
+                  value={editName}
+                  onChange={(event) => setEditName(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      void saveEditTag();
+                    } else if (event.key === 'Escape') {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      cancelEditTag();
+                    }
+                  }}
+                  className="min-w-[6rem] max-w-[12rem] rounded-md border border-sky-200 bg-white px-1.5 py-0.5 text-xs text-slate-800 outline-none"
+                  aria-label={t('Editar nome', 'Editar nombre', 'Edit name')}
+                />
+                <button
+                  type="button"
+                  disabled={editSaving || !editName.trim()}
+                  onClick={() => void saveEditTag()}
+                  className="rounded-full bg-sky-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-sky-700 disabled:opacity-40"
+                >
+                  {editSaving ? <Loader2 className="h-3 w-3 animate-spin" /> : t('OK', 'OK', 'OK')}
+                </button>
+                <button
+                  type="button"
+                  onClick={cancelEditTag}
+                  className="rounded-full p-0.5 hover:bg-sky-200"
+                  aria-label={t('Cancelar', 'Cancelar', 'Cancel')}
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </span>
+            );
+          }
           return (
             <span
               key={email}
-              className="inline-flex max-w-full items-center gap-1 rounded-full bg-sky-50 px-2 py-1 text-xs text-sky-900"
+              className="inline-flex max-w-full items-center gap-0.5 rounded-full bg-sky-50 px-1.5 py-1 text-xs text-sky-900"
             >
-              <span className="truncate">{known?.name || email}</span>
               <button
                 type="button"
-                onClick={() => removeEmail(email)}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  startEditTag(email);
+                }}
+                className="inline-flex max-w-[14rem] items-center gap-1 truncate rounded-full px-1 py-0.5 hover:bg-sky-100"
+                title={t(
+                  'Clica para editar o nome guardado',
+                  'Haz clic para editar el nombre guardado',
+                  'Click to edit the saved name',
+                )}
+              >
+                <Pencil className="h-2.5 w-2.5 shrink-0 opacity-50" />
+                <span className="truncate">{display}</span>
+              </button>
+              <button
+                type="button"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  removeEmail(email);
+                }}
                 className="rounded-full p-0.5 hover:bg-sky-100"
                 aria-label={t('Remover', 'Quitar', 'Remove')}
               >
@@ -344,6 +466,14 @@ export function MeetGuestPicker({ locale, companyId, emails, onChange, placehold
           {t('Contacto guardado:', 'Contacto guardado:', 'Contact saved:')} {savedNotice}
         </p>
       )}
+
+      {showManageLink && companyId ? (
+        <p className="mt-2 text-[11px] text-slate-500">
+          <Link href={contactsHref} className="font-medium text-sky-700 hover:underline">
+            {t('Gerir contactos (editar nomes)', 'Gestionar contactos (editar nombres)', 'Manage contacts (edit names)')}
+          </Link>
+        </p>
+      ) : null}
     </div>
   );
 }

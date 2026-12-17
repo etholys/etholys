@@ -373,9 +373,19 @@ export function MeetScheduleDialog({
 
           <aside className="space-y-5">
             <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-              <div className="flex items-center gap-2">
-                <Users className="h-5 w-5 text-slate-500" />
-                <h3 className="font-semibold text-slate-900">{t('Convidados', 'Invitados', 'Guests')}</h3>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Users className="h-5 w-5 text-slate-500" />
+                  <h3 className="font-semibold text-slate-900">{t('Convidados', 'Invitados', 'Guests')}</h3>
+                </div>
+                {companyId ? (
+                  <a
+                    href={`/hub/meet/contacts?companyId=${encodeURIComponent(companyId)}`}
+                    className="text-xs font-medium text-sky-700 hover:underline"
+                  >
+                    {t('Editar nomes', 'Editar nombres', 'Edit names')}
+                  </a>
+                ) : null}
               </div>
               <div className="mt-3">
                 <MeetGuestPicker
