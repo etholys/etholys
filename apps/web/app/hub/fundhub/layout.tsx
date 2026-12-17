@@ -1,7 +1,7 @@
 'use client';
 
 import { Suspense, useState, useEffect, useMemo } from 'react';
-import { useSession, signOut } from 'next-auth/react';
+import { useSession } from 'next-auth/react';
 import { useRouter, usePathname, useSearchParams } from 'next/navigation';
 import { useApp } from '@/app/providers';
 import { ui } from '@/lib/i18n';
@@ -9,7 +9,6 @@ import Link from 'next/link';
 import {
   LayoutDashboard,
   Settings,
-  LogOut,
   Menu,
   X,
   ChevronDown,
@@ -27,7 +26,8 @@ import {
   Building2,
   FileText,
 } from 'lucide-react';
-import { cn, getInitials, isLikelyDbId } from '@/lib/utils';
+import { cn, isLikelyDbId } from '@/lib/utils';
+import { AccountSwitcher } from '@/components/hub/AccountSwitcher';
 import { SystemLicenseGate } from '@/components/hub/SystemLicenseGate';
 import { FundHubAssistantDock } from '@/components/fundhub/FundHubAssistantDock';
 import { AppearanceToggle } from '@/components/hub/AppearanceToggle';
@@ -54,7 +54,7 @@ type SidebarProposal = Pick<
 >;
 
 function FundHubShellInner({ children }: { children: React.ReactNode }) {
-  const { data: session, status } = useSession();
+  const { status } = useSession();
   const router = useRouter();
   const pathname = usePathname();
   const searchParams = useSearchParams();
@@ -682,35 +682,14 @@ function FundHubShellInner({ children }: { children: React.ReactNode }) {
             </div>
           </div>
 
-          {!collapsed && (
-            <div className="mt-1 flex items-center gap-3 px-3 py-2">
-              <div className="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-full bg-teal-500/20 text-xs font-bold text-teal-100">
-                {getInitials(session?.user?.name)}
-              </div>
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-sm font-medium text-white">{session?.user?.name ?? ''}</p>
-                <p className="truncate text-xs text-white/70">{session?.user?.email ?? ''}</p>
-              </div>
-              <button
-                type="button"
-                onClick={() => signOut({ callbackUrl: '/login' })}
-                className="text-white/70 transition hover:text-red-300"
-                title={tr('auth.logout')}
-              >
-                <LogOut className="h-4 w-4" />
-              </button>
-            </div>
-          )}
-          {collapsed && (
-            <button
-              type="button"
-              onClick={() => signOut({ callbackUrl: '/login' })}
-              className="mt-1 flex w-full items-center justify-center rounded-lg py-2 text-white/70 transition hover:text-red-300"
-              title={tr('auth.logout')}
-            >
-              <LogOut className="h-4 w-4" />
-            </button>
-          )}
+          <AccountSwitcher
+            locale={locale}
+            tone="dark"
+            compact={collapsed}
+            dropUp
+            className={collapsed ? 'mt-1 flex w-full justify-center' : 'mt-1 w-full'}
+            avatarClassName="h-8 w-8 bg-teal-500/20 text-teal-100"
+          />
         </div>
       </aside>
 

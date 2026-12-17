@@ -4,7 +4,7 @@ import type { ReactNode } from 'react';
 import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
-import { signOut, useSession } from 'next-auth/react';
+import { useSession } from 'next-auth/react';
 import {
   ChevronDown,
   Compass,
@@ -15,18 +15,18 @@ import {
   Radar,
   Sunrise,
   X,
-  LogOut,
   type LucideIcon,
 } from 'lucide-react';
 import { useApp } from '@/app/providers';
 import { SystemAtmosphere } from '@/components/hub/SystemAtmosphere';
 import { SystemLicenseGate } from '@/components/hub/SystemLicenseGate';
 import { CompanyPicker } from '@/components/hub/CompanyPicker';
+import { AccountSwitcher } from '@/components/hub/AccountSwitcher';
 import { AppearanceToggle } from '@/components/hub/AppearanceToggle';
 import { NotificationsBell } from '@/components/notifications/NotificationsBell';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { useEnsureActiveCompany } from '@/hooks/useEnsureActiveCompany';
-import { cn, getInitials } from '@/lib/utils';
+import { cn } from '@/lib/utils';
 import { sysTheme, type SystemAccent } from '@/lib/system-shell';
 import { ETHOLYS_PRODUCTS, type EtholysProductId } from '@/lib/etholys-products';
 import type { Locale } from '@/lib/i18n';
@@ -76,7 +76,7 @@ export function ProductAppShell({
   const pathname = usePathname();
   const router = useRouter();
   const { locale, setLocale, activeCompanyId, setActiveCompanyId } = useApp();
-  const { data: session, status } = useSession();
+  const { status } = useSession();
   const { companies, companiesReady, companiesLoadError, reloadCompanies, companyId: ensuredId } =
     useEnsureActiveCompany();
   const meta = ETHOLYS_PRODUCTS[product];
@@ -282,39 +282,14 @@ export function ProductAppShell({
               {!collapsed && <span className="truncate">{(locale || 'es').toUpperCase()}</span>}
               {collapsed && <span className="sr-only">{(locale || 'es').toUpperCase()}</span>}
             </button>
-            {!collapsed ? (
-              <div className="flex items-center gap-3 px-3 py-2">
-                <div
-                  className={cn(
-                    'flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-full text-xs font-bold',
-                    sysTheme.avatar[accent]
-                  )}
-                >
-                  {getInitials(session?.user?.name)}
-                </div>
-                <div className="min-w-0 flex-1">
-                  <p className="truncate text-sm font-medium text-white">{session?.user?.name ?? ''}</p>
-                  <p className="truncate text-xs text-white/40">{session?.user?.email ?? ''}</p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => signOut({ callbackUrl: '/login' })}
-                  className="text-white/40 transition hover:text-red-400"
-                  title={loc === 'es' ? 'Salir' : loc === 'en' ? 'Log out' : 'Sair'}
-                >
-                  <LogOut className="h-4 w-4" />
-                </button>
-              </div>
-            ) : (
-              <button
-                type="button"
-                onClick={() => signOut({ callbackUrl: '/login' })}
-                className="flex w-full items-center justify-center rounded-lg py-2 text-white/40 transition hover:text-red-400"
-                title={loc === 'es' ? 'Salir' : loc === 'en' ? 'Log out' : 'Sair'}
-              >
-                <LogOut className="h-4 w-4" />
-              </button>
-            )}
+            <AccountSwitcher
+              locale={loc}
+              tone="dark"
+              compact={collapsed}
+              dropUp
+              className={collapsed ? 'flex w-full justify-center' : 'w-full'}
+              avatarClassName={cn('h-8 w-8', sysTheme.avatar[accent])}
+            />
           </div>
         </aside>
 

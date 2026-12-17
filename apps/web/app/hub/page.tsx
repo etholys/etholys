@@ -1,7 +1,7 @@
 'use client';
 
 import type { ComponentType } from 'react';
-import { useSession, signOut } from 'next-auth/react';
+import { useSession } from 'next-auth/react';
 import { useRouter } from 'next/navigation';
 import { useEffect, useState } from 'react';
 import { useApp } from '@/app/providers';
@@ -9,7 +9,7 @@ import type { Locale } from '@/lib/i18n';
 import Link from 'next/link';
 import {
   Layers, BarChart3, Sprout, HandCoins, Cpu, Target, LayoutGrid,
-  LogOut, Globe, ArrowRight, Lock, ExternalLink, BrainCircuit, Video, PenLine, CheckSquare, CalendarDays,
+  Globe, ArrowRight, Lock, ExternalLink, BrainCircuit, Video, PenLine, CheckSquare, CalendarDays,
   FlaskConical,
   Sunrise,
   Navigation,
@@ -21,6 +21,7 @@ import { useLicensedSystems } from '@/hooks/useLicensedSystems';
 import { resolveHubCardAccess } from '@/lib/hub-system-license';
 import { useEnsureActiveCompany } from '@/hooks/useEnsureActiveCompany';
 import { CompanyPicker } from '@/components/hub/CompanyPicker';
+import { AccountSwitcher } from '@/components/hub/AccountSwitcher';
 import { AppearanceToggle } from '@/components/hub/AppearanceToggle';
 import { SystemAtmosphere } from '@/components/hub/SystemAtmosphere';
 import { NotificationsBell } from '@/components/notifications/NotificationsBell';
@@ -483,17 +484,7 @@ export default function HubPage() {
               {t(locale, 'Sitio', 'Site', 'Site')}
             </Link>
             <div className="ml-1 flex items-center gap-2 border-l border-white/10 pl-2">
-              <div className="flex h-7 w-7 items-center justify-center rounded-full bg-teal-500/20 text-xs font-bold text-teal-200">
-                {firstName?.charAt(0)?.toUpperCase() || '?'}
-              </div>
-              <button
-                type="button"
-                onClick={() => signOut({ callbackUrl: '/login' })}
-                className="text-white/40 transition hover:text-red-300"
-                title={t(locale, 'Cerrar sesión', 'Sair', 'Sign out')}
-              >
-                <LogOut className="h-4 w-4" />
-              </button>
+              <AccountSwitcher locale={locale} tone="dark" compact />
             </div>
           </div>
         </div>

@@ -1,7 +1,7 @@
 'use client';
 
 import { Suspense, useEffect, useState } from 'react';
-import { useSession, signOut } from 'next-auth/react';
+import { useSession } from 'next-auth/react';
 import { useRouter, usePathname, useSearchParams } from 'next/navigation';
 import { useApp } from '@/app/providers';
 import Link from 'next/link';
@@ -9,7 +9,6 @@ import {
   LayoutDashboard,
   Building2,
   Settings,
-  LogOut,
   Menu,
   X,
   ChevronDown,
@@ -23,7 +22,8 @@ import {
   Radio,
   GraduationCap,
 } from 'lucide-react';
-import { cn, getInitials } from '@/lib/utils';
+import { cn } from '@/lib/utils';
+import { AccountSwitcher } from '@/components/hub/AccountSwitcher';
 import { NexusRunwayProvider } from '@/components/nexus/NexusRunwayContext';
 import { NexusCopilotRail } from '@/components/nexus/NexusCopilotRail';
 import { SystemLicenseGate } from '@/components/hub/SystemLicenseGate';
@@ -59,7 +59,7 @@ const nx = {
 };
 
 function NexusLayoutShell({ children }: { children: React.ReactNode }) {
-  const { data: session, status } = useSession();
+  const { status } = useSession();
   const router = useRouter();
   const pathname = usePathname();
   const searchParams = useSearchParams();
@@ -510,35 +510,14 @@ function NexusLayoutShell({ children }: { children: React.ReactNode }) {
             </div>
           </div>
 
-          {!collapsed && (
-            <div className="mt-1 flex items-center gap-3 px-3 py-2">
-              <div className={cn('flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-full text-xs font-bold', nx.avatar)}>
-                {getInitials(session?.user?.name)}
-              </div>
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-sm font-medium text-white">{session?.user?.name ?? ''}</p>
-                <p className="truncate text-xs text-white/40">{session?.user?.email ?? ''}</p>
-              </div>
-              <button
-                type="button"
-                onClick={() => signOut({ callbackUrl: '/login' })}
-                className="text-white/40 transition hover:text-red-400"
-                title={tr('auth.logout')}
-              >
-                <LogOut className="h-4 w-4" />
-              </button>
-            </div>
-          )}
-          {collapsed && (
-            <button
-              type="button"
-              onClick={() => signOut({ callbackUrl: '/login' })}
-              className="mt-1 flex w-full items-center justify-center rounded-lg py-2 text-white/40 transition hover:text-red-400"
-              title={tr('auth.logout')}
-            >
-              <LogOut className="h-4 w-4" />
-            </button>
-          )}
+          <AccountSwitcher
+            locale={locale}
+            tone="dark"
+            compact={collapsed}
+            dropUp
+            className={collapsed ? 'mt-1 flex w-full justify-center' : 'mt-1 w-full'}
+            avatarClassName={cn('h-8 w-8', nx.avatar)}
+          />
         </div>
       </aside>
 

@@ -10,15 +10,18 @@ import { useApp } from '@/app/providers';
  * depender de ter visitado FORGE/NEXUS antes.
  */
 export function ActiveCompanyBootstrap() {
-  const { status } = useSession();
+  const { data: session, status } = useSession();
+  const userId = (session?.user as { id?: string } | undefined)?.id ?? null;
   const { activeCompanyId, setActiveCompanyId } = useApp();
   const activeRef = useRef(activeCompanyId);
   activeRef.current = activeCompanyId;
-  const ranForUser = useRef(false);
+  const ranForUser = useRef<string | null>(null);
 
   const ensure = useCallback(async () => {
     if (status !== 'authenticated') return;
     try {
+      // Keep multi-account jar in sync whenever Hub loads
+      void fetch('/api/auth/accounts', { cache: 'no-store', credentials: 'include' });
       const r = await fetch('/api/companies', { cache: 'no-store', credentials: 'include' });
       if (!r.ok) return;
       const d = (await r.json()) as { companies?: { id?: string }[] };
@@ -36,14 +39,14 @@ export function ActiveCompanyBootstrap() {
   }, [setActiveCompanyId, status]);
 
   useEffect(() => {
-    if (status !== 'authenticated') {
-      ranForUser.current = false;
+    if (status !== 'authenticated' || !userId) {
+      ranForUser.current = null;
       return;
     }
-    if (ranForUser.current) return;
-    ranForUser.current = true;
+    if (ranForUser.current === userId) return;
+    ranForUser.current = userId;
     void ensure();
-  }, [status, ensure]);
+  }, [status, userId, ensure]);
 
   return null;
 }

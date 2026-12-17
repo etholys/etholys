@@ -20,6 +20,7 @@ function LoginContent() {
   const searchParams = useSearchParams();
   const { tr, locale, setLocale } = useApp();
   const inviteFromUrl = (searchParams.get('invite') || searchParams.get('code') || '').trim();
+  const addAccount = searchParams.get('addAccount') === '1';
   const precommercial =
     (process.env.NEXT_PUBLIC_ETHOLYS_PRECOMMERCIAL || '').toLowerCase() === 'true' ||
     (process.env.NEXT_PUBLIC_ETHOLYS_PRECOMMERCIAL || '').toLowerCase() === '1' ||
@@ -277,7 +278,9 @@ function LoginContent() {
     setGoogleLoading(true);
     const cb = form.inviteCode.trim()
       ? `/?invite=${encodeURIComponent(form.inviteCode.trim())}`
-      : '/';
+      : addAccount
+        ? '/hub'
+        : '/';
     signIn('google', { redirect: true, callbackUrl: cb });
   };
 
@@ -371,7 +374,13 @@ function LoginContent() {
           </div>
 
           <h3 className="text-2xl font-bold text-gray-900 mb-1">
-            {inviteFromUrl && accountExists && isLogin && !showExistingLogin
+            {addAccount
+              ? locale === 'es'
+                ? 'Añadir otra cuenta'
+                : locale === 'pt'
+                  ? 'Adicionar outra conta'
+                  : 'Add another account'
+              : inviteFromUrl && accountExists && isLogin && !showExistingLogin
               ? locale === 'es'
                 ? 'Ya tienes cuenta'
                 : locale === 'pt'
@@ -388,7 +397,13 @@ function LoginContent() {
                 : tr('auth.signup')}
           </h3>
           <p className="text-gray-500 mb-6">
-            {inviteFromUrl && accountExists && isLogin && !showExistingLogin
+            {addAccount
+              ? locale === 'es'
+                ? 'Inicia sesión con la cuenta que quieres usar. La anterior seguirá disponible para cambiar.'
+                : locale === 'pt'
+                  ? 'Entre com a conta que quer usar. A anterior continua disponível para alternar.'
+                  : 'Sign in with the account you want to use. The previous one stays available to switch.'
+              : inviteFromUrl && accountExists && isLogin && !showExistingLogin
               ? locale === 'es'
                 ? 'El convite no incluye contraseña. Crea una nueva con el correo de abajo.'
                 : locale === 'pt'
@@ -418,6 +433,16 @@ function LoginContent() {
                   ? 'Acesse o ecossistema ETHOLYS'
                   : 'Access the ETHOLYS ecosystem'}
           </p>
+
+          {addAccount && (
+            <div className="mb-4 rounded-lg border border-teal-200 bg-teal-50 px-3 py-2.5 text-sm text-teal-900">
+              {locale === 'es'
+                ? 'Puedes conectar hasta varias cuentas y cambiar entre ellas sin cerrar el navegador.'
+                : locale === 'pt'
+                  ? 'Pode ligar várias contas e alternar entre elas sem fechar o browser.'
+                  : 'You can connect several accounts and switch between them without closing the browser.'}
+            </div>
+          )}
 
           {inviteLoading && (
             <div className="mb-4 flex items-center gap-2 text-sm text-slate-500">

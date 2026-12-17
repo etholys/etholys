@@ -1,8 +1,15 @@
 'use client';
 
-import { SessionProvider } from 'next-auth/react';
+import { SessionProvider, useSession } from 'next-auth/react';
 import type { Session } from 'next-auth';
-import { useState, useEffect, createContext, useContext } from 'react';
+import {
+  useState,
+  useEffect,
+  createContext,
+  useContext,
+  useRef,
+  type MutableRefObject,
+} from 'react';
 import type { Locale } from '@/lib/i18n';
 import { normalizeLocale, t } from '@/lib/i18n';
 import { ActiveCompanyBootstrap } from '@/components/hub/ActiveCompanyBootstrap';
@@ -14,6 +21,7 @@ import {
   readStoredAppearance,
   type Appearance,
 } from '@/lib/appearance';
+import { readStoredCompanyId, writeStoredCompanyId } from '@/lib/active-company-storage';
 
 function readCookie(name: string): string | null {
   if (typeof document === 'undefined') return null;
@@ -59,6 +67,33 @@ export function useApp() {
   return useContext(AppContext);
 }
 
+function CompanyPreferenceSync({
+  activeCompanyId,
+  setActiveCompanyId,
+}: {
+  activeCompanyId: string | null;
+  setActiveCompanyId: (id: string | null) => void;
+}) {
+  const { data: session, status } = useSession();
+  const userId = (session?.user as { id?: string } | undefined)?.id ?? null;
+  const prevUserId = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (status !== 'authenticated' || !userId) return;
+    if (prevUserId.current === userId) return;
+    prevUserId.current = userId;
+    const saved = readStoredCompanyId(userId);
+    if (saved && saved !== activeCompanyId) {
+      setActiveCompanyId(saved);
+      writeStoredCompanyId(userId, saved);
+    } else if (activeCompanyId) {
+      writeStoredCompanyId(userId, activeCompanyId);
+    }
+  }, [status, userId, activeCompanyId, setActiveCompanyId]);
+
+  return null;
+}
+
 export default function Providers({
   children,
   session,
@@ -70,6 +105,7 @@ export default function Providers({
   const [localeReady, setLocaleReady] = useState(false);
   const [appearance, setAppearanceState] = useState<Appearance>('dark');
   const [activeCompanyId, setActiveCompanyId] = useState<string | null>(null);
+  const userIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     const saved = readStoredLocale();
@@ -77,10 +113,10 @@ export default function Providers({
     document.cookie = `rc360_locale=${saved}; path=/; max-age=31536000; SameSite=Lax`;
     localStorage.setItem('rc360_locale', saved);
     setLocaleReady(true);
-    const savedCompany = localStorage.getItem('rc360_company');
+    const savedCompany = readStoredCompanyId();
     if (savedCompany) {
       setActiveCompanyId(savedCompany);
-      document.cookie = `rc360_company=${encodeURIComponent(savedCompany)}; path=/; max-age=31536000; SameSite=Lax`;
+      writeStoredCompanyId(null, savedCompany);
     }
     const nextAppearance = readStoredAppearance();
     setAppearanceState(nextAppearance);
@@ -102,13 +138,7 @@ export default function Providers({
 
   const handleSetCompany = (id: string | null) => {
     setActiveCompanyId(id);
-    if (id) {
-      localStorage.setItem('rc360_company', id);
-      document.cookie = `rc360_company=${encodeURIComponent(id)}; path=/; max-age=31536000; SameSite=Lax`;
-    } else {
-      localStorage.removeItem('rc360_company');
-      document.cookie = 'rc360_company=; path=/; max-age=0; SameSite=Lax';
-    }
+    writeStoredCompanyId(userIdRef.current, id);
   };
 
   const tr = (key: string) => t(key, locale);
@@ -127,10 +157,21 @@ export default function Providers({
           tr,
         }}
       >
+        <UserIdBridge userIdRef={userIdRef} />
+        <CompanyPreferenceSync
+          activeCompanyId={activeCompanyId}
+          setActiveCompanyId={handleSetCompany}
+        />
         <ActiveCompanyBootstrap />
         <NotificationToasts />
         {children}
       </AppContext.Provider>
     </SessionProvider>
   );
+}
+
+function UserIdBridge({ userIdRef }: { userIdRef: MutableRefObject<string | null> }) {
+  const { data: session } = useSession();
+  userIdRef.current = (session?.user as { id?: string } | undefined)?.id ?? null;
+  return null;
 }

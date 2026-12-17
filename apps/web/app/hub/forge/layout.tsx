@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { ForgeNotificationsBell } from '@/components/forge/ForgeNotificationsBell';
-import { useSession, signOut } from 'next-auth/react';
+import { useSession } from 'next-auth/react';
 import { useRouter, usePathname } from 'next/navigation';
 import { useApp } from '@/app/providers';
 import Link from 'next/link';
@@ -12,14 +12,14 @@ import {
   Trophy,
   Award,
   Route,
-  LogOut,
   Menu,
   Building2,
   UserCircle,
   Map,
   Settings,
 } from 'lucide-react';
-import { cn, getInitials } from '@/lib/utils';
+import { cn } from '@/lib/utils';
+import { AccountSwitcher } from '@/components/hub/AccountSwitcher';
 import type { ForgeAccessContext } from '@/lib/forge/access-context-shared';
 import {
   defaultRedirectForCourseOnly,
@@ -55,10 +55,10 @@ export default function ForgeLayout({ children }: { children: React.ReactNode })
     { href: '/hub/forge/certificados', icon: Award, label: ft('forge.nav.certificates') },
     { href: '/hub/forge/settings', icon: Settings, label: ft('forge.nav.settings') },
   ];
-  const { data: session, status } = useSession();
+  const { status } = useSession();
   const router = useRouter();
   const pathname = usePathname();
-  const { activeCompanyId, setActiveCompanyId } = useApp();
+  const { activeCompanyId, setActiveCompanyId, locale } = useApp();
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [companies, setCompanies] = useState<{ id: string; shortName: string; color?: string }[]>([]);
   const [companyMenuOpen, setCompanyMenuOpen] = useState(false);
@@ -283,27 +283,13 @@ export default function ForgeLayout({ children }: { children: React.ReactNode })
 
         <div className="border-t border-white/10 p-3">
           <AppearanceToggle className="mb-1" />
-          <div className="flex items-center gap-2 px-2 py-2">
-            <div
-              className={cn(
-                'flex h-8 w-8 items-center justify-center rounded-full text-xs font-bold',
-                fg.avatar
-              )}
-            >
-              {getInitials(session?.user?.name)}
-            </div>
-            <div className="min-w-0 flex-1">
-              <p className="truncate text-sm font-medium text-white">{session?.user?.name}</p>
-              <p className="truncate text-[10px] text-white/40">{session?.user?.email}</p>
-            </div>
-            <button
-              type="button"
-              onClick={() => signOut({ callbackUrl: '/login' })}
-              className="text-white/35 hover:text-red-300"
-            >
-              <LogOut className="h-4 w-4" />
-            </button>
-          </div>
+          <AccountSwitcher
+            locale={locale}
+            tone="dark"
+            dropUp
+            className="w-full"
+            avatarClassName={cn('h-8 w-8', fg.avatar)}
+          />
         </div>
       </aside>
 
