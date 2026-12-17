@@ -4,9 +4,27 @@ import { useApp } from '@/app/providers';
 import { useSession } from 'next-auth/react';
 import Link from 'next/link';
 import { useState, useEffect } from 'react';
-import { Sparkles, ArrowRight, FlaskConical, Users, Plus, Copy, Check, Trash2, Mail, Hammer, DollarSign } from 'lucide-react';
+import { Sparkles, ArrowRight, FlaskConical, Users, Plus, Copy, Check, Trash2, Mail, Hammer, DollarSign, MessagesSquare } from 'lucide-react';
 
 const tools = [
+  {
+    id: 'athena',
+    name: 'ATHENA',
+    tagline: {
+      es: 'Asistente de trabajo — solo con invitación',
+      pt: 'Assistente de trabalho — só com convite',
+      en: 'Work assistant — invite only',
+    },
+    description: {
+      es: 'Conversación libre, proyectos e instrucciones, búsqueda web y selector de modelo: Claude y Gemini, con nivel de esfuerzo.',
+      pt: 'Conversa livre, projetos e instruções, pesquisa web e seletor de modelo: Claude e Gemini, com nível de esforço.',
+      en: 'Open chat, projects and instructions, web search, and a model picker: Claude and Gemini, with an effort level.',
+    },
+    icon: MessagesSquare,
+    color: 'from-orange-700 to-rose-900',
+    href: '/lab/athena',
+    active: true,
+  },
   {
     id: 'muse',
     name: 'MUSE',

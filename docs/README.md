@@ -15,6 +15,7 @@
 | **[architecture/etholys-meet.md](./architecture/etholys-meet.md)** | **Meet — reuniões transversais (motor + espelhos FORGE/SIEP/NEXUS)** |
 | **[architecture/lab-muse.md](./architecture/lab-muse.md)** | **Lab MUSE — inteligência de inovação interna (pipeline → ANVIL)** |
 | **[architecture/lab-anvil.md](./architecture/lab-anvil.md)** | **Lab ANVIL — agente de engenharia interno (Cursor/Abacus Lab)** |
+| **[architecture/lab-athena.md](./architecture/lab-athena.md)** | **Lab Athena — assistente de trabalho interno (convite)** |
 | **[architecture/etholys-billing.md](./architecture/etholys-billing.md)** | **Billing — licenças, faturas Etholys, Stripe Checkout/Invoicing** |
 | **[architecture/etholys-fundhub.md](./architecture/etholys-fundhub.md)** | **FundHub — captação: evidência oficial, pipeline, proposta** |
 | **[architecture/etholys-aurora-polaris-radar.md](./architecture/etholys-aurora-polaris-radar.md)** | **AURORA / POLARIS / RADAR — incubadora, mapa, digitalização produtiva** |

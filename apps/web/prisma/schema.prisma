@@ -124,6 +124,8 @@ model User {
   labAnvilProjectMembers        LabAnvilProjectMember[]      @relation("LabAnvilProjectMemberUser")
   labAnvilProjectMembersInvited LabAnvilProjectMember[]      @relation("LabAnvilProjectMemberInviter")
   labAnvilSessionsCreated       LabAnvilSession[]            @relation("LabAnvilSessionCreator")
+  labAthenaProjects             LabAthenaProject[]           @relation("LabAthenaProjectOwner")
+  labAthenaChats                LabAthenaChat[]              @relation("LabAthenaChatOwner")
   studioFoldersCreated          StudioFolder[]               @relation("StudioFolderCreator")
   studioDocumentsCreated        StudioDocument[]             @relation("StudioDocumentCreator")
   studioShares                  StudioShare[]                @relation("StudioShareUser")
@@ -4395,4 +4397,51 @@ model CalendarEvent {
   createdBy   User      @relation("CalendarEventCreator", fields: [createdById], references: [id], onDelete: Cascade)
 
   @@index([companyId, startsAt])
+}
+
+/// Athena — assistente de trabalho interno do Lab (convite). Um dono, conversas privadas.
+model LabAthenaProject {
+  id           String          @id @default(cuid())
+  ownerId      String
+  name         String
+  instructions String          @default("") @db.Text
+  createdAt    DateTime        @default(now())
+  updatedAt    DateTime        @updatedAt
+  owner        User            @relation("LabAthenaProjectOwner", fields: [ownerId], references: [id], onDelete: Cascade)
+  chats        LabAthenaChat[]
+
+  @@index([ownerId])
+}
+
+model LabAthenaChat {
+  id        String              @id @default(cuid())
+  ownerId   String
+  projectId String?
+  title     String              @default("Nova conversa")
+  /// Id do catálogo em lib/lab-athena/models.ts
+  modelId   String
+  /// low | medium | high | xhigh | max
+  effort    String              @default("medium")
+  webSearch Boolean             @default(true)
+  createdAt DateTime            @default(now())
+  updatedAt DateTime            @updatedAt
+  owner     User                @relation("LabAthenaChatOwner", fields: [ownerId], references: [id], onDelete: Cascade)
+  project   LabAthenaProject?   @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  messages  LabAthenaMessage[]
+
+  @@index([ownerId, updatedAt])
+  @@index([projectId])
+}
+
+model LabAthenaMessage {
+  id            String        @id @default(cuid())
+  chatId        String
+  /// user | assistant
+  role          String
+  content       String        @db.Text
+  searchQueries Json?
+  createdAt     DateTime      @default(now())
+  chat          LabAthenaChat @relation(fields: [chatId], references: [id], onDelete: Cascade)
+
+  @@index([chatId, createdAt])
 }

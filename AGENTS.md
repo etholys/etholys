@@ -18,6 +18,7 @@ Este ficheiro é o **ponto de entrada** para humanos e agentes que trabalham no 
 | **RADAR — digitalização produtiva** | [docs/architecture/etholys-radar.md](./docs/architecture/etholys-radar.md) | `/hub/radar`: agricultura fechada; agroindústria, pecuária e carbono no mesmo laço. Sem dossiê na UI |
 | **Lab MUSE — inovação / I+D+i interno** | [docs/architecture/lab-muse.md](./docs/architecture/lab-muse.md) | `/lab/muse` — sugestões estratégicas, observatório; pipeline → ANVIL (não fundir) |
 | **Lab ANVIL — agente de engenharia interno** | [docs/architecture/lab-anvil.md](./docs/architecture/lab-anvil.md) | `/lab/anvil` — 1 agente/projeto, OSS vs Etholys, deploy targets, owners+convites |
+| **Lab Athena — assistente de trabalho** | [docs/architecture/lab-athena.md](./docs/architecture/lab-athena.md) | `/lab/athena` — conversa geral só para quem tem convite do Lab. Modelos Claude e Gemini. Não é agente de produto |
 | **System admin vs empresa** | [docs/architecture/system-admin.md](./docs/architecture/system-admin.md) | Master Etholys (`ETHOLYS_PLATFORM_ADMIN_EMAILS`) ≠ admin de cliente |
 | **Licenças e pagamentos** | [docs/architecture/etholys-billing.md](./docs/architecture/etholys-billing.md) | Assinaturas, licenciamento, add-ons, comissões, faturas Etholys |
 | **Motor de vídeo CHORUS (ops)** | [docs/MEET-JITSI-CONTABO.md](./docs/MEET-JITSI-CONTABO.md) | Subir `meet.etholys.com` — ops only; nunca expor na UI |
