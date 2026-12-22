@@ -54,6 +54,7 @@ services:
       dockerfile: Dockerfile
     container_name: etholys-anvil-runner
     restart: unless-stopped
+    init: true
     env_file:
       - ./anvil-runner.env
     volumes:
