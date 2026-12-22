@@ -246,6 +246,37 @@ export async function createPullRequest(
   return { number: data.number, html_url: data.html_url };
 }
 
+export async function findOpenPullRequest(
+  ref: GithubRepoRef,
+  head: string,
+  base: string,
+): Promise<{ number: number; html_url: string } | null> {
+  const list = await gh<Array<{ number: number; html_url: string }>>(
+    `/repos/${ref.owner}/${ref.repo}/pulls?state=open&head=${encodeURIComponent(`${ref.owner}:${head}`)}&base=${encodeURIComponent(base)}`,
+  );
+  return list[0] ? { number: list[0].number, html_url: list[0].html_url } : null;
+}
+
+/** Merge (squash) — falha se GitHub reportar conflito / checks obrigatórios em falta. */
+export async function mergePullRequest(
+  ref: GithubRepoRef,
+  number: number,
+  opts: { expectedHeadSha?: string; commitTitle?: string },
+): Promise<{ sha: string; merged: boolean }> {
+  const data = await gh<{ sha: string; merged: boolean }>(
+    `/repos/${ref.owner}/${ref.repo}/pulls/${number}/merge`,
+    {
+      method: 'PUT',
+      body: JSON.stringify({
+        merge_method: 'squash',
+        ...(opts.expectedHeadSha ? { sha: opts.expectedHeadSha } : {}),
+        ...(opts.commitTitle ? { commit_title: opts.commitTitle } : {}),
+      }),
+    },
+  );
+  return data;
+}
+
 export function isTextyPath(path: string): boolean {
   const ext = path.split('.').pop()?.toLowerCase() || '';
   return [

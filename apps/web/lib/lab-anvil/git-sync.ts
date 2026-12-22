@@ -22,7 +22,7 @@ const MAX_FILE_BYTES = 800_000;
 
 type AgentMemory = Record<string, unknown>;
 
-async function mergeAgentMemory(projectId: string, patch: AgentMemory): Promise<void> {
+export async function mergeAgentMemory(projectId: string, patch: AgentMemory): Promise<void> {
   const agent = await prisma.labAnvilAgent.findUnique({
     where: { projectId },
     select: { memoryJson: true },
@@ -270,6 +270,8 @@ export async function triggerContaboDeploy(opts: {
   prUrl?: string;
   branch?: string;
   note?: string;
+  /** Nunca migrate deploy automático em prod; só informativo no webhook. */
+  allowMigrations?: boolean;
 }) {
   const webhook =
     process.env.ANVIL_CONTABO_DEPLOY_WEBHOOK?.trim() ||
@@ -304,6 +306,7 @@ export async function triggerContaboDeploy(opts: {
       branch: opts.branch || 'main',
       prUrl: opts.prUrl || null,
       note: opts.note || null,
+      allowMigrations: opts.allowMigrations === true,
       at: new Date().toISOString(),
     }),
   });

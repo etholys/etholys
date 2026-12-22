@@ -27,6 +27,8 @@ services:
       dockerfile: Dockerfile
     container_name: etholys-web-prod
     restart: unless-stopped
+    extra_hosts:
+      - 'host.docker.internal:host-gateway'
     env_file:
       - ../apps/web/.env
     environment:
@@ -42,6 +44,36 @@ services:
         condition: service_healthy
     networks:
       - etholys
+      - anvil
+
+  # ANVIL (Lab) — workspaces git isolados para o agente. Só na rede interna `anvil`
+  # (sem Postgres, sem portas publicadas). Segredos em infra/anvil-runner.env.
+  anvil-runner:
+    build:
+      context: ../services/anvil-runner
+      dockerfile: Dockerfile
+    container_name: etholys-anvil-runner
+    restart: unless-stopped
+    env_file:
+      - ./anvil-runner.env
+    volumes:
+      - anvil_runner_data:/data
+    mem_limit: 2560m
+    memswap_limit: 3072m
+    cpus: 1.5
+    pids_limit: 512
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETUID
+      - SETGID
+      - DAC_OVERRIDE
+      - FOWNER
+    networks:
+      - anvil
 
   caddy:
     image: caddy:2-alpine
@@ -76,7 +108,10 @@ volumes:
   etholys_web_uploads_siep:
   caddy_data:
   caddy_config:
+  anvil_runner_data:
 
 networks:
   etholys:
+    driver: bridge
+  anvil:
     driver: bridge

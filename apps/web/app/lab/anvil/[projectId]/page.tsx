@@ -17,6 +17,9 @@ import {
   FileCode2,
   ExternalLink,
   GitBranch,
+  FlaskConical,
+  Upload,
+  ShieldCheck,
 } from 'lucide-react';
 
 function isFileWorkspace(kind: string | undefined): boolean {
@@ -25,6 +28,75 @@ function isFileWorkspace(kind: string | undefined): boolean {
 
 function isGitWorkspace(kind: string | undefined): boolean {
   return kind === 'etholys_monorepo' || kind === 'external_repo';
+}
+
+type LiveStep = {
+  id: string;
+  kind: 'tool' | 'text';
+  name?: string;
+  input?: string;
+  output?: string;
+  text?: string;
+  done?: boolean;
+};
+
+type WorkspaceStatus = {
+  branch: string;
+  baseBranch: string;
+  head: string;
+  ahead: number | null;
+  behind: number | null;
+  uncommitted: number;
+  changedFiles: Array<{ status: string; path: string }>;
+  deps: { state: string };
+};
+
+async function readSse(
+  body: ReadableStream<Uint8Array>,
+  onEvent: (event: string, data: unknown) => void,
+): Promise<void> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buf = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    let idx: number;
+    while ((idx = buf.indexOf('\n\n')) >= 0) {
+      const chunk = buf.slice(0, idx);
+      buf = buf.slice(idx + 2);
+      let event = 'message';
+      const dataLines: string[] = [];
+      for (const line of chunk.split('\n')) {
+        if (line.startsWith('event: ')) event = line.slice(7).trim();
+        else if (line.startsWith('data: ')) dataLines.push(line.slice(6));
+      }
+      if (!dataLines.length) continue;
+      try {
+        onEvent(event, JSON.parse(dataLines.join('\n')));
+      } catch {
+        /* ignore malformed chunk */
+      }
+    }
+  }
+}
+
+function summarizeToolInput(input: unknown): string {
+  if (!input || typeof input !== 'object') return '';
+  const o = input as Record<string, unknown>;
+  const main = o.command ?? o.path ?? o.pattern ?? o.path_prefix ?? '';
+  const extra = o.glob ? ` (${String(o.glob)})` : '';
+  return `${String(main).slice(0, 200)}${extra}`;
+}
+
+function diffLineClass(line: string): string {
+  if (line.startsWith('+++') || line.startsWith('---')) return 'text-slate-400';
+  if (line.startsWith('+')) return 'text-emerald-300 bg-emerald-500/5';
+  if (line.startsWith('-')) return 'text-red-300 bg-red-500/5';
+  if (line.startsWith('@@')) return 'text-sky-300';
+  if (line.startsWith('diff --git')) return 'text-amber-300 font-semibold pt-2';
+  return 'text-slate-400';
 }
 
 type DeployTarget = {
@@ -50,6 +122,12 @@ type Message = {
     blockedReasons?: string[];
     appliedFiles?: Array<{ path: string; size: number }>;
     applyErrors?: Array<{ path: string; error: string }>;
+    toolsUsed?: string[];
+    writtenPaths?: string[];
+    engine?: string;
+    modelSelection?: string;
+    modelRouting?: Array<{ model: string; tier?: string; auto?: boolean; reason?: string }>;
+    estimatedUsd?: number;
   } | null;
   createdAt: string;
 };
@@ -97,6 +175,13 @@ type Project = {
         files?: number;
       };
       lastDeploy?: { at?: string; status?: number; branch?: string; prUrl?: string | null };
+      lastVerify?: {
+        at?: string;
+        ok?: boolean;
+        mode?: string;
+        scope?: string;
+        logTail?: string;
+      };
     } | null;
   } | null;
   deployTargets: DeployTarget[];
@@ -114,9 +199,20 @@ export default function AnvilProjectPage() {
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState('');
+  const [modelSelection, setModelSelection] = useState('auto');
   const [sending, setSending] = useState(false);
-  const [tab, setTab] = useState<'chat' | 'files' | 'git' | 'deploy' | 'members' | 'settings'>('chat');
-  const [gitBusy, setGitBusy] = useState<'sync' | 'pr' | 'ship' | null>(null);
+  const [tab, setTab] = useState<
+    'chat' | 'workspace' | 'files' | 'test' | 'publish' | 'git' | 'deploy' | 'members' | 'settings'
+  >('chat');
+  const [gitBusy, setGitBusy] = useState<'sync' | 'pr' | 'ship' | 'verify' | 'publish' | null>(null);
+  const [verifyLog, setVerifyLog] = useState('');
+  const [verifyOk, setVerifyOk] = useState<boolean | null>(null);
+  const [publishGate, setPublishGate] = useState<{
+    ok: boolean;
+    blockedReasons: string[];
+    warnings: string[];
+  } | null>(null);
+  const [verifyOverride, setVerifyOverride] = useState(false);
   const [prTitle, setPrTitle] = useState('');
   const [memberEmail, setMemberEmail] = useState('');
   const [newTarget, setNewTarget] = useState({ kind: 'contabo', label: 'Contabo prod' });
@@ -131,6 +227,22 @@ export default function AnvilProjectPage() {
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [buildingPreview, setBuildingPreview] = useState(false);
   const [newFilePath, setNewFilePath] = useState('index.html');
+  const [liveSteps, setLiveSteps] = useState<LiveStep[]>([]);
+  const [liveModel, setLiveModel] = useState('');
+  const [wsEnabled, setWsEnabled] = useState<boolean | null>(null);
+  const [wsStatus, setWsStatus] = useState<WorkspaceStatus | null>(null);
+  const [wsDiff, setWsDiff] = useState('');
+  const [wsBusy, setWsBusy] = useState<'status' | 'diff' | 'exec' | null>(null);
+  const [termCmd, setTermCmd] = useState('');
+  const [termLog, setTermLog] = useState<
+    Array<{ cmd: string; output: string; exitCode: number; timedOut?: boolean }>
+  >([]);
+  const [publishResult, setPublishResult] = useState<{
+    prUrl?: string;
+    prNumber?: number;
+    merged: boolean;
+    deployed: boolean;
+  } | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
 
   const t = (es: string, pt: string, en: string) =>
@@ -176,6 +288,33 @@ export default function AnvilProjectPage() {
       setFilesLoading(false);
     }
   }, [projectId]);
+
+  const loadPublishGate = useCallback(async () => {
+    const qs = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : '';
+    const res = await fetch(`/api/lab/anvil/projects/${projectId}/publish${qs}`);
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data.workspace) setWsStatus(data.workspace);
+    setPublishGate(data.gate || null);
+    if (data.lastVerify?.ok != null) setVerifyOk(!!data.lastVerify.ok);
+    if (data.lastVerify?.logTail) setVerifyLog((prev) => prev || data.lastVerify.logTail);
+  }, [projectId, sessionId]);
+
+  const loadWorkspace = useCallback(async (sid: string) => {
+    setWsBusy('status');
+    try {
+      const res = await fetch(`/api/lab/anvil/sessions/${sid}/workspace`);
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error || 'Workspace indisponível');
+        return;
+      }
+      setWsEnabled(!!data.enabled);
+      setWsStatus(data.enabled ? data.status : null);
+    } finally {
+      setWsBusy(null);
+    }
+  }, []);
 
   const openFile = async (path: string) => {
     const res = await fetch(
@@ -317,7 +456,10 @@ export default function AnvilProjectPage() {
     if (tab === 'files' && project && isFileWorkspace(project.workspaceKind)) {
       loadFiles();
     }
-  }, [tab, project?.workspaceKind, project, loadFiles]);
+    if ((tab === 'publish' || tab === 'test') && project && isFileWorkspace(project.workspaceKind)) {
+      loadPublishGate();
+    }
+  }, [tab, project?.workspaceKind, project, loadFiles, loadPublishGate]);
 
   const syncFromGithub = async () => {
     setGitBusy('sync');
@@ -361,6 +503,55 @@ export default function AnvilProjectPage() {
     }
   };
 
+  const runVerify = async (scope: 'typecheck' | 'lint' = 'typecheck') => {
+    setGitBusy('verify');
+    setError('');
+    try {
+      const res = await fetch(`/api/lab/anvil/projects/${projectId}/test/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope, sessionId: wsEnabled ? sessionId : undefined }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error || 'Verify falhou');
+        return;
+      }
+      const outcome = data.outcome as { ok?: boolean; log?: string; mode?: string; pending?: boolean };
+      setVerifyLog(outcome.log || '');
+      setVerifyOk(outcome.pending ? null : !!outcome.ok);
+      await loadProject();
+      await loadPublishGate();
+    } finally {
+      setGitBusy(null);
+    }
+  };
+
+  const publishPipeline = async () => {
+    setGitBusy('publish');
+    setError('');
+    try {
+      const res = await fetch(`/api/lab/anvil/projects/${projectId}/publish`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: prTitle.trim() || undefined,
+          verifyOverride: verifyOverride && isOwner,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setPublishGate(data.gate || null);
+        setError(data.error || 'Publish bloqueado');
+        return;
+      }
+      await loadProject();
+      await loadPublishGate();
+    } finally {
+      setGitBusy(null);
+    }
+  };
+
   const shipToContabo = async (withPr: boolean) => {
     setGitBusy('ship');
     setError('');
@@ -372,6 +563,7 @@ export default function AnvilProjectPage() {
           createPr: withPr,
           skipPr: !withPr,
           title: prTitle.trim() || undefined,
+          verifyOverride: verifyOverride && isOwner,
         }),
       });
       const data = await res.json();
@@ -387,7 +579,21 @@ export default function AnvilProjectPage() {
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, sending]);
+  }, [messages, sending, liveSteps.length]);
+
+  useEffect(() => {
+    setWsStatus(null);
+    setWsDiff('');
+    setTermLog([]);
+    setPublishResult(null);
+  }, [sessionId]);
+
+  useEffect(() => {
+    if (!sessionId || !project || !isGitWorkspace(project.workspaceKind)) return;
+    if (tab === 'workspace' || tab === 'test' || tab === 'publish') {
+      loadWorkspace(sessionId);
+    }
+  }, [tab, sessionId, project?.workspaceKind, project, loadWorkspace]);
 
   // Sync preview URL from deploy target config
   useEffect(() => {
@@ -445,20 +651,145 @@ export default function AnvilProjectPage() {
       },
     ]);
 
+    setLiveSteps([]);
     try {
-      const res = await fetch(`/api/lab/anvil/sessions/${sid}/messages`, {
+      const res = await fetch(`/api/lab/anvil/sessions/${sid}/messages/stream`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ content: text }),
+        body: JSON.stringify({ content: text, modelSelection }),
       });
-      const data = await res.json();
-      if (!res.ok) {
+      if (!res.ok || !res.body) {
+        const data = await res.json().catch(() => ({}));
         setError(data.error || 'Erro do agente');
+      } else {
+        await readSse(res.body, (event, data) => {
+          const d = data as Record<string, unknown>;
+          if (event === 'tool_call') {
+            setLiveSteps((prev) => [
+              ...prev,
+              { id: String(d.id), kind: 'tool', name: String(d.name), input: summarizeToolInput(d.input) },
+            ]);
+          } else if (event === 'tool_result') {
+            setLiveSteps((prev) =>
+              prev.map((s) =>
+                s.id === String(d.id) ? { ...s, output: String(d.output || '').slice(0, 1500), done: true } : s,
+              ),
+            );
+          } else if (event === 'assistant_text') {
+            setLiveSteps((prev) => [...prev, { id: `t-${prev.length}`, kind: 'text', text: String(d.text || '') }]);
+          } else if (event === 'model') {
+            setLiveModel(`${String(d.model)} · ${String(d.tier)}`);
+          } else if (event === 'workspace') {
+            setWsStatus(d.status as WorkspaceStatus);
+            setWsEnabled(true);
+          } else if (event === 'error') {
+            setError(String(d.message || 'Erro do agente'));
+          }
+        });
       }
       await loadSession(sid!);
       await loadProject();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Ligação interrompida — o agente continua no servidor; recarrega a sessão.');
+      if (sid) await loadSession(sid);
     } finally {
       setSending(false);
+      setLiveSteps([]);
+      setLiveModel('');
+    }
+  };
+
+  const loadDiff = async (path?: string) => {
+    if (!sessionId) return;
+    setWsBusy('diff');
+    try {
+      const res = await fetch(`/api/lab/anvil/sessions/${sessionId}/workspace`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'diff', path }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error || 'Erro no diff');
+        return;
+      }
+      setWsDiff(data.diff.patch || '(sem alterações)');
+    } finally {
+      setWsBusy(null);
+    }
+  };
+
+  const runTerminal = async () => {
+    if (!sessionId || !termCmd.trim()) return;
+    const cmd = termCmd.trim();
+    setTermCmd('');
+    setWsBusy('exec');
+    try {
+      const res = await fetch(`/api/lab/anvil/sessions/${sessionId}/workspace`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'exec', command: cmd, timeoutSec: 300 }),
+      });
+      const data = await res.json();
+      setTermLog((prev) => [
+        ...prev.slice(-30),
+        res.ok
+          ? { cmd, output: data.result.output, exitCode: data.result.exitCode, timedOut: data.result.timedOut }
+          : { cmd, output: data.error || 'erro', exitCode: -1 },
+      ]);
+      await loadWorkspace(sessionId);
+    } finally {
+      setWsBusy(null);
+    }
+  };
+
+  const publishWorkspace = async (mode: 'pr' | 'merge_ship') => {
+    if (!sessionId) return;
+    if (
+      mode === 'merge_ship' &&
+      !confirm(
+        t(
+          '¿Merge a main y desplegar en producción (Contabo)?',
+          'Fazer merge em main e deploy em produção (Contabo)?',
+          'Merge into main and deploy to production (Contabo)?',
+        ),
+      )
+    ) {
+      return;
+    }
+    setGitBusy('publish');
+    setError('');
+    setPublishResult(null);
+    try {
+      const res = await fetch(`/api/lab/anvil/projects/${projectId}/publish`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId,
+          title: prTitle.trim() || undefined,
+          verifyOverride: verifyOverride && isOwner,
+          merge: mode === 'merge_ship',
+          ship: mode === 'merge_ship',
+        }),
+      });
+      const data = await res.json();
+      if (data.gate) setPublishGate(data.gate);
+      if (!res.ok) {
+        setError(
+          [data.error || 'Publish bloqueado', ...(data.conflicts?.length ? [`Conflitos: ${data.conflicts.join(', ')}`] : [])].join(' — '),
+        );
+        return;
+      }
+      setPublishResult({
+        prUrl: data.pr?.url,
+        prNumber: data.pr?.number,
+        merged: !!data.merged?.merged,
+        deployed: !!data.deploy?.ok,
+      });
+      await loadProject();
+      await loadWorkspace(sessionId);
+    } finally {
+      setGitBusy(null);
     }
   };
 
@@ -564,7 +895,16 @@ export default function AnvilProjectPage() {
         {(
           [
             ['chat', t('Chat', 'Chat', 'Chat')],
+            ...(isGitWorkspace(project.workspaceKind)
+              ? ([['workspace', t('Workspace', 'Workspace', 'Workspace')]] as const)
+              : []),
             ['files', t('Archivos', 'Ficheiros', 'Files')],
+            ...(isFileWorkspace(project.workspaceKind)
+              ? ([
+                  ['test', t('Test', 'Test', 'Test')],
+                  ['publish', t('Publicar', 'Publicar', 'Publish')],
+                ] as const)
+              : []),
             ...(isGitWorkspace(project.workspaceKind)
               ? ([['git', 'GitHub']] as const)
               : []),
@@ -624,9 +964,9 @@ export default function AnvilProjectPage() {
                   </p>
                   <p>
                     {t(
-                      'Pide un cambio. El agente planifica, escribe archivos y los aplica al working copy. Luego: GitHub → PR → Ship.',
-                      'Pede uma mudança. O agente planeia, escreve ficheiros e aplica-os ao working copy. Depois: GitHub → PR → Ship.',
-                      'Ask for a change. The agent plans, writes files, and applies them to the working copy. Then: GitHub → PR → Ship.',
+                      'Pide un cambio. El agente usa herramientas (leer/escribir/verify). Luego: Test → Publicar (PR + Ship).',
+                      'Pede uma mudança. O agente usa ferramentas (ler/escrever/verify). Depois: Test → Publicar (PR + Ship).',
+                      'Ask for a change. The agent uses tools (read/write/verify). Then: Test → Publish (PR + Ship).',
                     )}
                   </p>
                 </div>
@@ -637,11 +977,35 @@ export default function AnvilProjectPage() {
                   className={`rounded-xl px-4 py-3 text-sm whitespace-pre-wrap ${
                     m.role === 'user'
                       ? 'bg-slate-800 text-slate-100 ml-8'
-                      : 'bg-amber-500/5 border border-amber-500/10 text-slate-200 mr-4'
+                      : m.role === 'tool'
+                        ? 'bg-slate-800/40 border border-slate-700 text-slate-400 mx-6 text-xs font-mono'
+                        : 'bg-amber-500/5 border border-amber-500/10 text-slate-200 mr-4'
                   }`}
                 >
                   <div className="text-[10px] uppercase text-slate-500 mb-1">{m.role}</div>
-                  {m.content}
+                  {m.role === 'tool' ? m.content.slice(0, 1200) : m.content}
+                  {m.metaJson?.modelRouting && m.metaJson.modelRouting.length > 0 && (
+                    <p className="mt-2 text-[11px] text-slate-500">
+                      {m.metaJson.modelSelection === 'auto' || !m.metaJson.modelSelection
+                        ? 'Auto'
+                        : m.metaJson.modelSelection}
+                      {' · '}
+                      {[...new Set(m.metaJson.modelRouting.map((r) => r.model))].join(' → ')}
+                      {typeof m.metaJson.estimatedUsd === 'number' && m.metaJson.estimatedUsd > 0
+                        ? ` · ~$${m.metaJson.estimatedUsd.toFixed(4)}`
+                        : ''}
+                    </p>
+                  )}
+                  {m.metaJson?.toolsUsed && m.metaJson.toolsUsed.length > 0 && (
+                    <p className="mt-2 text-[11px] text-slate-500">
+                      tools: {m.metaJson.toolsUsed.join(', ')}
+                    </p>
+                  )}
+                  {m.metaJson?.writtenPaths && m.metaJson.writtenPaths.length > 0 && (
+                    <p className="mt-1 text-[11px] text-emerald-400/90">
+                      {t('Escritos:', 'Escritos:', 'Written:')} {m.metaJson.writtenPaths.join(', ')}
+                    </p>
+                  )}
                   {m.metaJson?.artifacts && m.metaJson.artifacts.length > 0 && (
                     <div className="mt-3 pt-3 border-t border-slate-700/50 space-y-1">
                       <div className="flex items-center justify-between gap-2">
@@ -688,15 +1052,73 @@ export default function AnvilProjectPage() {
                   )}
                 </div>
               ))}
+              {sending && liveSteps.length > 0 && (
+                <div className="space-y-1.5 mx-2">
+                  {liveSteps.map((s) =>
+                    s.kind === 'text' ? (
+                      <div
+                        key={s.id}
+                        className="rounded-xl px-4 py-3 text-sm whitespace-pre-wrap bg-amber-500/5 border border-amber-500/10 text-slate-200 mr-4"
+                      >
+                        {s.text}
+                      </div>
+                    ) : (
+                      <details
+                        key={s.id}
+                        className="rounded-lg bg-slate-800/40 border border-slate-700/70 text-xs font-mono text-slate-400 mx-4"
+                      >
+                        <summary className="px-3 py-1.5 cursor-pointer flex items-center gap-2">
+                          {s.done ? (
+                            <span className="text-emerald-400">✓</span>
+                          ) : (
+                            <Loader2 className="w-3 h-3 animate-spin text-amber-400" />
+                          )}
+                          <span className="text-amber-300">{s.name}</span>
+                          <span className="truncate">{s.input}</span>
+                        </summary>
+                        {s.output && (
+                          <pre className="px-3 pb-2 whitespace-pre-wrap max-h-60 overflow-auto text-[11px]">
+                            {s.output}
+                          </pre>
+                        )}
+                      </details>
+                    ),
+                  )}
+                </div>
+              )}
               {sending && (
                 <div className="flex items-center gap-2 text-amber-400 text-sm">
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  ANVIL…
+                  ANVIL…{liveModel ? <span className="text-xs text-slate-500">{liveModel}</span> : null}
                 </div>
               )}
               <div ref={bottomRef} />
             </div>
-            <div className="border-t border-slate-800 p-3 flex gap-2">
+            <div className="border-t border-slate-800 p-3 space-y-2">
+              <div className="flex items-center gap-2 text-xs text-slate-400 flex-wrap">
+                <span className="text-slate-500">{t('Modelo', 'Modelo', 'Model')}</span>
+                <select
+                  value={modelSelection}
+                  onChange={(e) => setModelSelection(e.target.value)}
+                  disabled={sending}
+                  className="px-2 py-1 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 text-xs"
+                >
+                  <option value="auto">
+                    {t('Auto (eficiente)', 'Auto (eficiente)', 'Auto (efficient)')}
+                  </option>
+                  <option value="claude-haiku-4-5">Haiku</option>
+                  <option value="claude-sonnet-4-6">Sonnet</option>
+                  <option value="claude-opus-4-6">Opus</option>
+                </select>
+                <span className="text-slate-600">
+                  {t(
+                    'Auto usa Haiku para explorar e Sonnet/Opus para implementar ou corrigir.',
+                    'Auto usa Haiku para explorar e Sonnet/Opus para implementar ou corrigir.',
+                    'Auto uses Haiku to explore and Sonnet/Opus to implement or fix.',
+                  )}
+                </span>
+              </div>
+              <div className="flex gap-2">
               <textarea
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
@@ -721,8 +1143,149 @@ export default function AnvilProjectPage() {
               >
                 <Send className="w-4 h-4" />
               </button>
+              </div>
             </div>
           </div>
+        </div>
+      )}
+
+      {tab === 'workspace' && isGitWorkspace(project.workspaceKind) && (
+        <div className="bg-slate-900 rounded-2xl border border-slate-800 p-4 space-y-4">
+          {!sessionId ? (
+            <p className="text-sm text-slate-400">
+              {t(
+                'Abre o crea una sesión: cada sesión tiene su clon git y su branch anvil/<sesión>.',
+                'Abre ou cria uma sessão: cada sessão tem o seu clone git e branch anvil/<sessão>.',
+                'Open or create a session: each session has its own git clone and anvil/<session> branch.',
+              )}
+            </p>
+          ) : wsEnabled === false ? (
+            <p className="text-sm text-slate-400">
+              {t(
+                'Runner no configurado en el servidor (ANVIL_RUNNER_URL). Usa Ficheiros/GitHub.',
+                'Runner não configurado no servidor (ANVIL_RUNNER_URL). Usa Ficheiros/GitHub.',
+                'Runner not configured on server (ANVIL_RUNNER_URL). Use Files/GitHub.',
+              )}
+            </p>
+          ) : (
+            <>
+              <div className="flex items-center justify-between gap-3 flex-wrap">
+                <h3 className="font-semibold text-white flex items-center gap-2">
+                  <GitBranch className="w-4 h-4 text-amber-400" />
+                  <span className="font-mono text-sm">{wsStatus?.branch || '…'}</span>
+                  {wsStatus && (
+                    <span className="text-xs text-slate-500 font-normal">
+                      ← {wsStatus.baseBranch} · {wsStatus.head.slice(0, 8)}
+                      {wsStatus.behind ? ` · ${wsStatus.behind} behind` : ''}
+                      {wsStatus.deps?.state ? ` · deps ${wsStatus.deps.state}` : ''}
+                    </span>
+                  )}
+                </h3>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => loadWorkspace(sessionId)}
+                    disabled={wsBusy !== null}
+                    className="px-3 py-1.5 text-xs rounded-lg border border-slate-600 text-slate-300 hover:bg-slate-800 disabled:opacity-50"
+                  >
+                    {wsBusy === 'status' ? <Loader2 className="w-3 h-3 animate-spin" /> : t('Actualizar', 'Atualizar', 'Refresh')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => loadDiff()}
+                    disabled={wsBusy !== null}
+                    className="px-3 py-1.5 text-xs rounded-lg bg-amber-600 text-white hover:bg-amber-500 disabled:opacity-50"
+                  >
+                    {wsBusy === 'diff' ? '…' : 'Diff'}
+                  </button>
+                </div>
+              </div>
+              {wsBusy === 'status' && !wsStatus && (
+                <p className="text-xs text-slate-500">
+                  {t(
+                    'Preparando clon git (primera vez ~30 s)…',
+                    'A preparar clone git (primeira vez ~30 s)…',
+                    'Preparing git clone (first time ~30 s)…',
+                  )}
+                </p>
+              )}
+              {wsStatus && (
+                <div className="space-y-1">
+                  <p className="text-[10px] uppercase text-slate-500">
+                    {t('Archivos cambiados', 'Ficheiros alterados', 'Changed files')} ({wsStatus.changedFiles.length})
+                  </p>
+                  {wsStatus.changedFiles.length === 0 && (
+                    <p className="text-xs text-slate-500">{t('Sin cambios', 'Sem alterações', 'No changes')}</p>
+                  )}
+                  {wsStatus.changedFiles.map((f) => (
+                    <button
+                      key={f.path}
+                      type="button"
+                      onClick={() => loadDiff(f.path)}
+                      className="block w-full text-left text-xs font-mono text-slate-300 hover:text-amber-300"
+                    >
+                      <span
+                        className={`inline-block w-5 ${
+                          f.status === 'A' ? 'text-emerald-400' : f.status === 'D' ? 'text-red-400' : 'text-amber-400'
+                        }`}
+                      >
+                        {f.status}
+                      </span>
+                      {f.path}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {wsDiff && (
+                <pre className="text-xs font-mono bg-slate-950 border border-slate-800 rounded-xl p-3 max-h-[55vh] overflow-auto">
+                  {wsDiff.split('\n').map((line, i) => (
+                    <div key={i} className={diffLineClass(line)}>
+                      {line || ' '}
+                    </div>
+                  ))}
+                </pre>
+              )}
+              {isOwner && (
+                <div className="space-y-2">
+                  <p className="text-[10px] uppercase text-slate-500">Terminal (owners)</p>
+                  {termLog.length > 0 && (
+                    <div className="bg-slate-950 border border-slate-800 rounded-xl p-3 max-h-[45vh] overflow-auto space-y-3">
+                      {termLog.map((e, i) => (
+                        <div key={i} className="text-xs font-mono">
+                          <div className="text-amber-300">$ {e.cmd}</div>
+                          <pre className="whitespace-pre-wrap text-slate-300">{e.output}</pre>
+                          <div className={e.exitCode === 0 ? 'text-emerald-500' : 'text-red-400'}>
+                            exit {e.exitCode}
+                            {e.timedOut ? ' (timeout)' : ''}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <div className="flex gap-2">
+                    <input
+                      value={termCmd}
+                      onChange={(e) => setTermCmd(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') runTerminal();
+                      }}
+                      placeholder="git status · git log --oneline -5 · cd apps/web && npx tsc --noEmit"
+                      disabled={wsBusy === 'exec'}
+                      className="flex-1 px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-sm text-slate-100 font-mono"
+                    />
+                    <button
+                      type="button"
+                      onClick={runTerminal}
+                      disabled={wsBusy === 'exec' || !termCmd.trim()}
+                      className="px-3 py-2 bg-slate-700 text-white rounded-lg text-sm hover:bg-slate-600 disabled:opacity-50"
+                    >
+                      {wsBusy === 'exec' ? <Loader2 className="w-4 h-4 animate-spin" /> : 'Run'}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </>
+          )}
         </div>
       )}
 
@@ -883,6 +1446,181 @@ export default function AnvilProjectPage() {
                 </div>
               </div>
             </>
+          )}
+        </div>
+      )}
+
+      {tab === 'test' && isFileWorkspace(project.workspaceKind) && (
+        <div className="bg-slate-900 rounded-2xl border border-slate-800 p-6 space-y-4">
+          <h3 className="font-semibold text-white flex items-center gap-2">
+            <FlaskConical className="w-4 h-4 text-amber-400" />
+            {t('Entorno de prueba', 'Ambiente de teste', 'Test environment')}
+          </h3>
+          <p className="text-sm text-slate-400">
+            {t(
+              'Verify estático antes de publicar. En producción dispara CI; en dev local usa tsc si ANVIL_ALLOW_LOCAL_VERIFY=1.',
+              'Verify estático antes de publicar. Em produção dispara CI; em dev local usa tsc se ANVIL_ALLOW_LOCAL_VERIFY=1.',
+              'Static verify before publish. On prod dispatches CI; locally runs tsc if ANVIL_ALLOW_LOCAL_VERIFY=1.',
+            )}
+          </p>
+          <div className="flex flex-wrap gap-2 items-center">
+            <button
+              type="button"
+              onClick={() => runVerify('typecheck')}
+              disabled={gitBusy === 'verify'}
+              className="flex items-center gap-2 px-4 py-2 rounded-lg bg-amber-600 text-white hover:bg-amber-500 disabled:opacity-50 text-sm"
+            >
+              {gitBusy === 'verify' ? <Loader2 className="w-4 h-4 animate-spin" /> : <ShieldCheck className="w-4 h-4" />}
+              Typecheck (apps/web)
+            </button>
+            {verifyOk === true && (
+              <span className="text-xs text-emerald-400 px-2 py-1 rounded-full bg-emerald-500/10 ring-1 ring-emerald-500/30">
+                OK verify
+              </span>
+            )}
+            {verifyOk === false && (
+              <span className="text-xs text-red-400 px-2 py-1 rounded-full bg-red-500/10 ring-1 ring-red-500/30">
+                Verify pendente / falhou
+              </span>
+            )}
+          </div>
+          {project.workspaceKind === 'sandbox' && previewUrl && (
+            <a
+              href={previewUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-2 text-sm text-amber-300 hover:underline"
+            >
+              <ExternalLink className="w-3 h-3" />
+              Preview estático
+            </a>
+          )}
+          {verifyLog && (
+            <pre className="text-xs font-mono bg-slate-950 border border-slate-800 rounded-xl p-4 max-h-[50vh] overflow-auto text-slate-300 whitespace-pre-wrap">
+              {verifyLog}
+            </pre>
+          )}
+        </div>
+      )}
+
+      {tab === 'publish' && isFileWorkspace(project.workspaceKind) && (
+        <div className="bg-slate-900 rounded-2xl border border-slate-800 p-6 space-y-5">
+          <h3 className="font-semibold text-white flex items-center gap-2">
+            <Upload className="w-4 h-4 text-amber-400" />
+            {t('Publicar', 'Publicar', 'Publish')}
+          </h3>
+          {publishGate && (
+            <div
+              className={`text-sm rounded-xl px-4 py-3 border ${
+                publishGate.ok
+                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
+                  : 'bg-red-500/10 border-red-500/30 text-red-200'
+              }`}
+            >
+              {publishGate.ok
+                ? t('Checklist OK — pode publicar', 'Checklist OK — pode publicar', 'Checklist OK — ready to publish')
+                : t('Bloqueado:', 'Bloqueado:', 'Blocked:')}
+              {!publishGate.ok && (
+                <ul className="list-disc ml-5 mt-1 text-xs">
+                  {publishGate.blockedReasons.map((r) => (
+                    <li key={r}>{r}</li>
+                  ))}
+                </ul>
+              )}
+              {publishGate.warnings?.length > 0 && (
+                <p className="text-xs text-amber-200/80 mt-2">{publishGate.warnings.join(' · ')}</p>
+              )}
+            </div>
+          )}
+          {isOwner && (
+            <label className="flex items-center gap-2 text-xs text-slate-400">
+              <input
+                type="checkbox"
+                checked={verifyOverride}
+                onChange={(e) => setVerifyOverride(e.target.checked)}
+              />
+              {t(
+                'Override verify (owners, usar com cuidado)',
+                'Override verify (owners, usar com cuidado)',
+                'Override verify (owners only)',
+              )}
+            </label>
+          )}
+          <input
+            value={prTitle}
+            onChange={(e) => setPrTitle(e.target.value)}
+            placeholder={t('Título PR (opcional)', 'Título PR (opcional)', 'PR title (optional)')}
+            className="w-full px-3 py-2 bg-slate-800 border border-slate-700 rounded-lg text-sm text-white"
+          />
+          {wsEnabled && sessionId ? (
+            <div className="space-y-3">
+              <p className="text-xs text-slate-400">
+                {t(
+                  'Sesión actual → commit en',
+                  'Sessão actual → commit em',
+                  'Current session → commit on',
+                )}{' '}
+                <span className="font-mono text-amber-300">{wsStatus?.branch || `anvil/${sessionId}`}</span>
+                {' · '}
+                {wsStatus?.changedFiles.length ?? 0} {t('archivos', 'ficheiros', 'files')}.{' '}
+                {t(
+                  'Integra main antes del PR (para en conflicto, sin pérdida). Merge + Deploy hace squash a main y dispara Ship (Contabo).',
+                  'Integra main antes do PR (pára em conflito, sem perda). Merge + Deploy faz squash para main e dispara Ship (Contabo).',
+                  'Merges main before the PR (stops on conflict, no data loss). Merge + Deploy squashes into main and triggers Ship (Contabo).',
+                )}
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => publishWorkspace('pr')}
+                  disabled={!isOwner || gitBusy === 'publish'}
+                  className="flex items-center gap-2 px-4 py-2 rounded-lg bg-amber-600 text-white hover:bg-amber-500 disabled:opacity-50 text-sm"
+                >
+                  {gitBusy === 'publish' ? <Loader2 className="w-4 h-4 animate-spin" /> : <GitBranch className="w-4 h-4" />}
+                  {t('Abrir PR', 'Abrir PR', 'Open PR')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => publishWorkspace('merge_ship')}
+                  disabled={!isOwner || gitBusy === 'publish' || !publishGate?.ok}
+                  className="flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-700 text-white hover:bg-emerald-600 disabled:opacity-50 text-sm"
+                >
+                  <Rocket className="w-4 h-4" />
+                  {t('Merge + Deploy prod', 'Merge + Deploy prod', 'Merge + Deploy prod')}
+                </button>
+              </div>
+              {publishResult && (
+                <div className="text-sm bg-slate-800/60 rounded-xl px-4 py-3 border border-slate-700 space-y-1">
+                  {publishResult.prUrl && (
+                    <a href={publishResult.prUrl} target="_blank" rel="noreferrer" className="text-amber-400 hover:underline">
+                      PR #{publishResult.prNumber}
+                    </a>
+                  )}
+                  <p className="text-xs text-slate-400">
+                    {publishResult.merged ? 'merged ✓' : 'PR aberta (não merged)'}
+                    {publishResult.deployed ? ' · deploy Contabo disparado (10–20 min)' : ''}
+                  </p>
+                </div>
+              )}
+            </div>
+          ) : isGitWorkspace(project.workspaceKind) ? (
+            <button
+              type="button"
+              onClick={publishPipeline}
+              disabled={!isOwner || gitBusy === 'publish'}
+              className="flex items-center gap-2 px-4 py-2 rounded-lg bg-amber-600 text-white hover:bg-amber-500 disabled:opacity-50 text-sm"
+            >
+              {gitBusy === 'publish' ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}
+              {t('Publicar (PR + Ship)', 'Publicar (PR + Ship)', 'Publish (PR + Ship)')}
+            </button>
+          ) : (
+            <p className="text-sm text-slate-500">
+              {t(
+                'Sandbox: usa Deploy → preview. Git PR só em monorepo.',
+                'Sandbox: usa Deploy → preview. Git PR só em monorepo.',
+                'Sandbox: use Deploy → preview. Git PR for monorepo only.',
+              )}
+            </p>
           )}
         </div>
       )}

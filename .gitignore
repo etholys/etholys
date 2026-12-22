@@ -37,3 +37,6 @@ scripts/deploy-forge.config.ps1
 *.lnk
 forge-deploy.tar
 forge-ui.tar
+
+# ANVIL runner secrets (server only)
+infra/anvil-runner.env

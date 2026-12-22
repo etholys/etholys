@@ -1,8 +1,8 @@
 # ETHOLYS Lab — ANVIL (agente de engenharia interno)
 
-**Status:** F0–F3 feito · **F4 MVP** (sync GitHub, PR, ship webhook) · ponte MUSE → ANVIL  
-**Versão:** 0.3  
-**Data:** 2026-08-07  
+**Status:** F0–F4 feito · **F5 MVP** (motor agente com tools, test verify, publish gates) · ponte MUSE → ANVIL  
+**Versão:** 0.4  
+**Data:** 2026-12-22  
 **Público:** admin Etholys / agentes de IA  
 
 **Fonte de verdade** para o desenvolvedor de código interno (**estilo Claude Code** no browser: chat → aplica ficheiros → PR → Contabo), exclusivo do Lab.  
@@ -86,7 +86,8 @@ Campos-chave do projeto: `visibility`, `relation`, `workspaceKind`, `repoUrl`, `
 | **F2** | Sandbox de ficheiros + preview URL estático | ✅ (MVP) |
 | **F3** | Deploy Contabo / custom por webhook | ✅ (MVP webhook) |
 | **F4** | Sync GitHub → working copy → branch + PR → webhook Contabo | ✅ MVP (dez/2026) |
-| **F5** | Extração assistida “para OSS” (sugerir API/pacote) | Pendente |
+| **F5** | Motor agente (tool loop), Test/Verify, Publish gates | ✅ MVP (dez/2026) |
+| **F6** | Extração assistida “para OSS” (sugerir API/pacote) | Pendente |
 
 ### F2 — APIs
 
@@ -116,6 +117,57 @@ Fluxo Etholys Core: projeto `etholys-core` (`workspaceKind=etholys_monorepo`, `r
 
 Listener exemplo: `scripts/anvil-contabo-deploy-webhook.sh` (git reset `origin/main` + `deploy-forge-web.sh`).
 
+### F5 — Motor de agente (próprio, sem Claude Agent SDK)
+
+| Peça | Caminho |
+|------|---------|
+| Loop multi-turn | `lib/lab-anvil/agent/run-loop.ts` |
+| Tools MVP | `grep_search`, `read_file`, `write_file`, `list_dir`, `run_verify`, `get_workspace_status` |
+| LLM | `llmGenerateToolTurn` em `lib/llm-client.ts` (Anthropic Messages + `tool_use` / `tool_result`) |
+| **Auto (modelo)** | `lib/lab-anvil/agent/auto-model.ts` — Haiku explora, Sonnet implementa, Opus/refino se verify falha ou loop longo; UI selector no chat (`modelSelection`) |
+| Mensagens `tool` | `LabAnvilMessage.role=tool` + `metaJson` (tool calls / result blocks) |
+| SSE opcional | `POST /api/lab/anvil/sessions/[id]/messages/stream` |
+
+**Test (verify)** — `POST /api/lab/anvil/projects/[id]/test/verify`
+
+- **Dev** (`ANVIL_ALLOW_LOCAL_VERIFY=1` + monorepo no disco): `npx tsc --noEmit` em `apps/web`.
+- **Contabo (prod container)**: por defeito **não** corre build pesado — dispara `.github/workflows/anvil-verify.yml` via `workflow_dispatch` (precisa `ANVIL_GITHUB_TOKEN`).
+- Resultado guardado em `LabAnvilAgent.memoryJson.lastVerify`.
+
+**Publish gates** — `GET/POST /api/lab/anvil/projects/[id]/publish` e gate em `git/ship`
+
+- Bloqueia: `.env`, chaves, paths `isBlockedRepoPath`, migrations Prisma **editadas no ANVIL** sem `allowMigrations`.
+- Exige verify OK ou `verifyOverride` (owners).
+- Ship webhook envia `allowMigrations: false` por defeito; **nunca** `prisma migrate deploy` automático no listener Contabo.
+- Snapshot textual (`snapshotNote`) anexado ao webhook para auditoria.
+
+UI: separadores **Test** (verify + log) e **Publicar** (checklist → PR + Ship) em `/lab/anvil/[projectId]`.
+
+### F5b — Workspace cloud (anvil-runner) — estilo Claude Code
+
+Serviço `services/anvil-runner` (Node, sem deps) no compose prod (`etholys-anvil-runner`), **só na rede Docker `anvil`** (partilhada com `web`; sem Postgres, sem portas publicadas). Limites: 1.5 CPU, 2.5 GB RAM, 512 pids, `no-new-privileges`, uid `runner`.
+
+| Peça | Detalhe |
+|------|---------|
+| Workspace | 1 por **sessão**: `git worktree` de um clone base em `/data` (volume `anvil_runner_data`), branch `anvil/<sessionId>` |
+| Token GitHub | Só no processo do runner (ficheiro lido e apagado no arranque); git fetch/push via `GIT_ASKPASS` só para github.com; hooks/fsmonitor desligados; config local perigosa bloqueia push |
+| Comandos | `bash -c` com env limpo (sem segredos), cwd confinado, timeout (default 120 s, máx 900 s), output cortado |
+| Bloqueios | `.env*` (excepto `*.example`), chaves, `.git/`, `node_modules/` |
+| Deps | `node_modules` partilhado em `/data/cache/deps/<hash package-lock>` (npm ci 1×, symlink por workspace) |
+| Verify | `tsc --noEmit` em `apps/web`; **OK = 0 erros nos ficheiros alterados** (erros antigos fora do diff são reportados, não bloqueiam). Guarda `tree` git → publish exige verify do mesmo conteúdo |
+
+API (Bearer `ANVIL_RUNNER_SECRET`): `POST /v1/workspaces/ensure`, `POST /v1/workspaces/:id/{status|read|write|edit|delete|list|glob|grep|exec|diff|verify|commit|sync-base|push|deps|remove}`, `GET /health`.
+
+Tools do agente (modo runner): `read_file`, `edit_file` (str_replace exacto), `write_file`, `delete_file`, `list_dir`, `glob`, `grep` (ripgrep), `run_command`, `git_diff`, `run_verify`, `get_workspace_status` — até 36 passos por mensagem, prompt caching Anthropic, compactação de outputs antigos. Projetos `sandbox` mantêm `LabAnvilFile`.
+
+Publish (owners, separador **Publicar** com sessão aberta): commit → merge `origin/main` na branch (conflito ⇒ `merge --abort`, nada perdido) → push `anvil/<sessão>` (nunca force, nunca main) → PR → **Merge + Deploy prod** = squash merge via API + webhook Ship. Bloqueia `schema.prisma`/migrations sem `allowMigrations` (o contentor web corre `migrate deploy` ao arrancar).
+
+UI: chat via SSE (passos das tools ao vivo), separador **Workspace** (branch, ficheiros alterados, diff, terminal para owners).
+
+APIs web: `GET/POST /api/lab/anvil/sessions/[id]/workspace` (status / `diff` / `exec`), `POST …/test/verify` e `GET/POST …/publish` aceitam `sessionId`.
+
+Testes: `cd apps/web && npm run test:anvil` · runner: `cd services/anvil-runner && npm test`.
+
 ### Ponte MUSE
 
 `POST /api/muse` com `action: implement` → `implementMuseSuggestionToAnvil` (brief no agente + sessão). Ver [lab-muse.md](./lab-muse.md).
@@ -128,7 +180,7 @@ Listener exemplo: `scripts/anvil-contabo-deploy-webhook.sh` (git reset `origin/m
 apps/web/
   app/lab/anvil/           # UI
   app/api/lab/anvil/       # APIs
-  lib/lab-anvil/           # access, policy, agent, sandbox-fs, github, git-sync, preview, deploy
+  lib/lab-anvil/           # access, policy, agent/, safety/, sandbox-fs, github, git-sync, preview, deploy
   lib/muse/implement-to-anvil.ts
   prisma/schema.prisma     # LabAnvil*
   prisma/migrations/manual_lab_anvil.sql
@@ -141,11 +193,25 @@ apps/web/
 ## 7. Env
 
 ```
-ETHOLYS_PLATFORM_ADMIN_EMAILS=etholys@gmail.com
-ANVIL_GITHUB_TOKEN=ghp_...
+ETHOLYS_PLATFORM_ADMIN_EMAILS=tiago@etholys.com,etholys@gmail.com
+ANVIL_GITHUB_TOKEN=ghp_...   # ou gho_ com push no repo
 ANVIL_DEFAULT_REPO_URL=https://github.com/etholys/etholys
-ANVIL_CONTABO_DEPLOY_WEBHOOK=http://127.0.0.1:9876/anvil/deploy
+ANVIL_CONTABO_DEPLOY_WEBHOOK=http://172.18.0.1:8791/   # gateway da rede Docker → host
 ANVIL_CONTABO_DEPLOY_SECRET=...
+# Verify local (dev): ANVIL_ALLOW_LOCAL_VERIFY=1, opcional ANVIL_MONOREPO_ROOT=/caminho/repo
+# Workspace cloud (web):
+ANVIL_RUNNER_URL=http://anvil-runner:8790
+ANVIL_RUNNER_SECRET=...      # = o do runner (openssl rand -hex 32)
 ```
 
+`infra/anvil-runner.env` (no servidor, não versionado): `ANVIL_RUNNER_SECRET`, `ANVIL_GITHUB_TOKEN`. Tem de existir antes de qualquer `docker compose` com `docker-compose.prod.yml`.
+
+Subir/actualizar só o runner: `cd /opt/etholys/infra && docker compose -f docker-compose.prod.yml up -d --build anvil-runner`.
+
 (owners Lab+ANVIL = allowlist system admin; F4 precisa do token GitHub e webhook Contabo)
+
+### Contabo (ops)
+
+- Serviço: `anvil-contabo-deploy.service` → `scripts/anvil-contabo-deploy-webhook.py` em `0.0.0.0:8791`
+- UFW: só `172.16.0.0/12` → `:8791` (não expor à internet)
+- Fluxo UI: Sync → chat/edita → **Abrir PR** → merge → **Ship** (dispara `deploy-forge-web.sh`)

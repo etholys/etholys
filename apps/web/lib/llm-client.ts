@@ -536,6 +536,220 @@ async function llmGenerateContentWithModel(
   };
 }
 
+/** Definição de tool Anthropic (client tools, não server tools). */
+export type LlmClientToolDefinition = {
+  name: string;
+  description: string;
+  input_schema: {
+    type: 'object';
+    properties: Record<string, unknown>;
+    required?: string[];
+    additionalProperties?: boolean;
+  };
+};
+
+export type LlmAnthropicTurnMessage = {
+  role: 'user' | 'assistant';
+  content: string | Array<Record<string, unknown>>;
+};
+
+export type LlmToolUseRequest = {
+  id: string;
+  name: string;
+  input: Record<string, unknown>;
+};
+
+export type LlmToolTurnResult = {
+  contentBlocks: Array<Record<string, unknown>>;
+  text: string;
+  stopReason: string;
+  toolUses: LlmToolUseRequest[];
+  usage?: LlmUsageSnapshot;
+  model: string;
+};
+
+function extractToolUsesAndText(content: Array<Record<string, unknown>> | undefined): {
+  text: string;
+  toolUses: LlmToolUseRequest[];
+} {
+  const blocks = content || [];
+  const texts: string[] = [];
+  const toolUses: LlmToolUseRequest[] = [];
+  for (const block of blocks) {
+    if (block.type === 'text' && typeof block.text === 'string') {
+      texts.push(block.text);
+    }
+    if (block.type === 'tool_use' && typeof block.id === 'string' && typeof block.name === 'string') {
+      toolUses.push({
+        id: block.id,
+        name: block.name,
+        input:
+          block.input && typeof block.input === 'object' && !Array.isArray(block.input)
+            ? (block.input as Record<string, unknown>)
+            : {},
+      });
+    }
+  }
+  return { text: texts.join(''), toolUses };
+}
+
+function isToolResultMessage(m: LlmAnthropicTurnMessage): boolean {
+  return (
+    m.role === 'user' &&
+    Array.isArray(m.content) &&
+    m.content.some((b) => b && (b as { type?: string }).type === 'tool_result')
+  );
+}
+
+/** Corta do início sem partir pares tool_use/tool_result: começa sempre num user de texto. */
+export function trimToolTurnMessages(
+  messages: LlmAnthropicTurnMessage[],
+  max: number,
+): LlmAnthropicTurnMessage[] {
+  if (messages.length <= max) return messages;
+  let start = messages.length - max;
+  while (
+    start < messages.length - 1 &&
+    (messages[start].role !== 'user' || isToolResultMessage(messages[start]))
+  ) {
+    start += 1;
+  }
+  return messages.slice(start);
+}
+
+/** Prompt caching incremental: breakpoint no último bloco da última mensagem. */
+function withCacheBreakpoint(messages: LlmAnthropicTurnMessage[]): LlmAnthropicTurnMessage[] {
+  if (messages.length === 0) return messages;
+  const last = messages[messages.length - 1];
+  const blocks: Array<Record<string, unknown>> =
+    typeof last.content === 'string'
+      ? [{ type: 'text', text: last.content }]
+      : last.content.map((b) => ({ ...b }));
+  if (blocks.length === 0) return messages;
+  blocks[blocks.length - 1] = { ...blocks[blocks.length - 1], cache_control: { type: 'ephemeral' } };
+  return [...messages.slice(0, -1), { role: last.role, content: blocks }];
+}
+
+/**
+ * Um turno Messages API com tools client-side (tool_use → caller executa → tool_result).
+ * Não altera llmGenerateContent — uso ANVIL / agentes com loop próprio.
+ */
+export async function llmGenerateToolTurn(opts: {
+  systemInstruction: string;
+  messages: LlmAnthropicTurnMessage[];
+  tools: LlmClientToolDefinition[];
+  maxOutputTokens?: number;
+  temperature?: number;
+  model?: string;
+  timeoutMs?: number;
+}): Promise<LlmToolTurnResult> {
+  const preferred = opts.model?.trim();
+  const pool = getLlmModelCandidates();
+  const models = preferred ? [preferred, ...pool.filter((m) => m !== preferred)] : pool;
+  let lastError: Error | null = null;
+
+  for (const model of models) {
+    try {
+      const key = getLlmApiKey();
+      const maxOut = clampMaxTokens(opts.maxOutputTokens ?? getLlmMaxOutputTokens());
+      const body: Record<string, unknown> = {
+        model,
+        max_tokens: maxOut,
+        system: [{ type: 'text', text: opts.systemInstruction, cache_control: { type: 'ephemeral' } }],
+        messages: withCacheBreakpoint(trimToolTurnMessages(opts.messages, 120)),
+        tools: opts.tools.map((t, i) =>
+          i === opts.tools.length - 1 ? { ...t, cache_control: { type: 'ephemeral' } } : t,
+        ),
+      };
+      if (!usesAdaptiveThinking(model)) {
+        body.temperature = opts.temperature ?? 0.2;
+      }
+
+      const response = await fetch(`${ANTHROPIC_API_ROOT}/messages`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': key,
+          'anthropic-version': ANTHROPIC_VERSION,
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(opts.timeoutMs ?? LLM_FETCH_TIMEOUT_MS),
+      });
+
+      const errText = await response.text();
+      if (!response.ok) {
+        if (isBillingLlmError(errText)) {
+          throw new LlmProviderError('billing', {
+            httpStatus: response.status,
+            providerDetail: errText.slice(0, 800),
+          });
+        }
+        if (isAuthLlmError(response.status, errText)) {
+          throw new LlmProviderError('auth', {
+            httpStatus: response.status,
+            providerDetail: errText.slice(0, 800),
+          });
+        }
+        const kind: LlmErrorCode = shouldTryNextModel(response.status, errText)
+          ? 'provider'
+          : 'unavailable';
+        throw new LlmProviderError(kind, {
+          httpStatus: response.status,
+          providerDetail: errText.slice(0, 800),
+        });
+      }
+
+      let data: {
+        content?: Array<Record<string, unknown>>;
+        stop_reason?: string;
+        usage?: {
+          input_tokens?: number;
+          output_tokens?: number;
+          cache_read_input_tokens?: number;
+          cache_creation_input_tokens?: number;
+        };
+      };
+      try {
+        data = JSON.parse(errText) as typeof data;
+      } catch {
+        throw new LlmProviderError('provider', {
+          providerDetail: `invalid JSON response from ${model}`,
+        });
+      }
+
+      const blocks = data.content || [];
+      const { text, toolUses } = extractToolUsesAndText(blocks);
+      if (!text.trim() && toolUses.length === 0) {
+        throw new LlmProviderError('provider', {
+          providerDetail: `empty tool turn (${model}, ${data.stop_reason || '?'})`,
+        });
+      }
+
+      const usage = usageFromAnthropicResponse(model, data.usage, 0);
+      recordLlmUsage(usage);
+
+      return {
+        contentBlocks: blocks,
+        text,
+        stopReason: data.stop_reason || 'end_turn',
+        toolUses,
+        usage,
+        model,
+      };
+    } catch (e: unknown) {
+      lastError = e instanceof Error ? e : new Error(String(e));
+      if (lastError instanceof LlmProviderError && lastError.code === 'auth') throw lastError;
+      if (isModelNotFoundError(lastError.message)) continue;
+      if (lastError instanceof LlmProviderError && lastError.code === 'billing') continue;
+    }
+  }
+
+  if (lastError instanceof LlmProviderError) throw lastError;
+  throw new LlmProviderError('unavailable', {
+    providerDetail: lastError?.message?.slice(0, 400) || 'tool turn failed',
+  });
+}
+
 export async function llmCompleteText(
   systemInstruction: string,
   userText: string,

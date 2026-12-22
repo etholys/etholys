@@ -23,7 +23,7 @@ export const TOOL_KEY_TO_HREF: Record<WorkspaceToolKey, string> = {
  * NÃO meter aqui emails de admins de empresas clientes (ex.: Rural Commerce) —
  * system admin ≠ CompanyUser.role=ADMIN. Fonte de verdade: ETHOLYS_PLATFORM_ADMIN_EMAILS.
  */
-const DEFAULT_SYSTEM_ADMINS = ['etholys@gmail.com'];
+const DEFAULT_SYSTEM_ADMINS = ['tiago@etholys.com', 'etholys@gmail.com'];
 
 export function isPrecommercialMode(): boolean {
   const v = (process.env.ETHOLYS_PRECOMMERCIAL ?? process.env.NEXT_PUBLIC_ETHOLYS_PRECOMMERCIAL ?? '')

@@ -1,0 +1,788 @@
+// ANVIL runner — isolated cloud workspaces (git clone per session) for the Lab coding agent.
+// Internal-only HTTP API (bearer secret). Never publish this port to the internet.
+import http from 'node:http';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
+import {
+  applyStrReplace,
+  capOutput,
+  isDeniedPath,
+  isValidBranchName,
+  isValidWorkspaceId,
+  parseGithubUrl,
+  resolveInside,
+} from './lib/paths.mjs';
+
+const VERSION = '1.0.0';
+const PORT = Number(process.env.PORT || 8790);
+const DATA = process.env.ANVIL_RUNNER_DATA || '/data';
+const REPOS = path.join(DATA, 'repos');
+const WS = path.join(DATA, 'ws');
+const CACHE = path.join(DATA, 'cache');
+const HOME_DIR = path.join(DATA, 'home');
+const ASKPASS = process.env.ANVIL_RUNNER_ASKPASS || path.join(path.dirname(new URL(import.meta.url).pathname), 'askpass.sh');
+const MAX_BODY = 6 * 1024 * 1024;
+const MAX_READ_BYTES = 2 * 1024 * 1024;
+const EXEC_DEFAULT_MS = 120_000;
+const EXEC_MAX_MS = 900_000;
+
+function loadSecret(file, envName) {
+  const f = path.join('/run/anvil-secrets', file);
+  let v = '';
+  try {
+    v = fs.readFileSync(f, 'utf8').trim();
+    try {
+      fs.unlinkSync(f);
+    } catch {
+      /* read-only */
+    }
+  } catch {
+    /* no file — dev mode */
+  }
+  if (!v) v = (process.env[envName] || '').trim();
+  delete process.env[envName];
+  return v;
+}
+
+const RUNNER_SECRET = loadSecret('runner_secret', 'ANVIL_RUNNER_SECRET');
+const GITHUB_TOKEN = loadSecret('github_token', 'ANVIL_GITHUB_TOKEN');
+
+if (!RUNNER_SECRET || RUNNER_SECRET.length < 24) {
+  console.error('[anvil-runner] ANVIL_RUNNER_SECRET missing or too short (min 24 chars)');
+  process.exit(1);
+}
+
+for (const d of [REPOS, WS, CACHE, HOME_DIR, path.join(CACHE, 'deps'), path.join(CACHE, 'npm'), path.join(CACHE, 'tsbuild')]) {
+  fs.mkdirSync(d, { recursive: true });
+}
+
+/** Env for agent-driven commands: no secrets, confined HOME. */
+function sandboxEnv(extra = {}) {
+  return {
+    PATH: '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+    HOME: HOME_DIR,
+    LANG: 'C.UTF-8',
+    TERM: 'dumb',
+    CI: '1',
+    FORCE_COLOR: '0',
+    NEXT_TELEMETRY_DISABLED: '1',
+    npm_config_cache: path.join(CACHE, 'npm'),
+    npm_config_update_notifier: 'false',
+    NODE_OPTIONS: '--max-old-space-size=1536',
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_CONFIG_NOSYSTEM: '1',
+    ...extra,
+  };
+}
+
+const GIT_SAFE_ARGS = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'safe.directory=*'];
+
+function run(cmd, args, opts = {}) {
+  const timeoutMs = opts.timeoutMs ?? 60_000;
+  const maxOut = opts.maxOut ?? 400_000;
+  return new Promise((resolve) => {
+    const started = Date.now();
+    let out = '';
+    let err = '';
+    let timedOut = false;
+    let child;
+    try {
+      child = spawn(cmd, args, {
+        cwd: opts.cwd,
+        env: opts.env || sandboxEnv(),
+        detached: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (e) {
+      resolve({ code: -1, stdout: '', stderr: String(e?.message || e), timedOut: false, durationMs: 0 });
+      return;
+    }
+    const kill = () => {
+      try {
+        process.kill(-child.pid, 'SIGKILL');
+      } catch {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          /* gone */
+        }
+      }
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      kill();
+    }, timeoutMs);
+    child.stdout.on('data', (d) => {
+      out += d;
+      if (out.length > maxOut * 2) out = out.slice(-maxOut);
+    });
+    child.stderr.on('data', (d) => {
+      err += d;
+      if (err.length > maxOut * 2) err = err.slice(-maxOut);
+    });
+    child.on('error', (e) => {
+      err += String(e?.message || e);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({ code: code ?? -1, stdout: out, stderr: err, timedOut, durationMs: Date.now() - started });
+    });
+  });
+}
+
+function git(cwd, args, opts = {}) {
+  return run('git', [...GIT_SAFE_ARGS, ...args], { cwd, env: sandboxEnv(opts.env), timeoutMs: opts.timeoutMs ?? 120_000 });
+}
+
+/** Network git (fetch/push/clone): token only via askpass env of this one subprocess. */
+function gitNet(cwd, args, timeoutMs = 300_000) {
+  return run('git', [...GIT_SAFE_ARGS, '-c', 'credential.helper=', ...args], {
+    cwd,
+    timeoutMs,
+    env: sandboxEnv({ GIT_ASKPASS: ASKPASS, ANVIL_GIT_TOKEN: GITHUB_TOKEN }),
+  });
+}
+
+async function gitOk(cwd, args, opts) {
+  const r = await git(cwd, args, opts);
+  if (r.code !== 0) {
+    throw Object.assign(new Error(`git ${args[0]} failed: ${(r.stderr || r.stdout).slice(-1500)}`), { status: 500 });
+  }
+  return r.stdout;
+}
+
+const DANGEROUS_GIT_CONFIG =
+  /^(url\..*|credential\..*|http\..*|include\..*|includeif\..*|core\.(askpass|fsmonitor|sshcommand|gitproxy|hookspath)|.*\.(uploadpack|receivepack|proxy|pushurl))$/i;
+
+async function assertSafeGitConfig(cwd) {
+  const r = await git(cwd, ['config', '--local', '--list', '--name-only']);
+  const bad = r.stdout
+    .split('\n')
+    .map((s) => s.trim())
+    .filter((k) => k && DANGEROUS_GIT_CONFIG.test(k));
+  if (bad.length) {
+    throw Object.assign(new Error(`refusing network git: unsafe local git config (${bad.join(', ')})`), { status: 409 });
+  }
+}
+
+// ---- locks ------------------------------------------------------------------
+const locks = new Map();
+async function withLock(key, fn) {
+  const prev = locks.get(key) || Promise.resolve();
+  let release;
+  const next = new Promise((r) => (release = r));
+  locks.set(key, prev.then(() => next));
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (locks.get(key) === next) locks.delete(key);
+  }
+}
+
+let execSlots = 2;
+const execQueue = [];
+async function withExecSlot(fn) {
+  if (execSlots <= 0) await new Promise((r) => execQueue.push(r));
+  execSlots -= 1;
+  try {
+    return await fn();
+  } finally {
+    execSlots += 1;
+    const n = execQueue.shift();
+    if (n) n();
+  }
+}
+
+// ---- workspace metadata -------------------------------------------------------
+function metaPath(id) {
+  return path.join(WS, `${id}.json`);
+}
+function wsDir(id) {
+  return path.join(WS, id);
+}
+
+async function loadMeta(id) {
+  if (!isValidWorkspaceId(id)) throw Object.assign(new Error('invalid workspace id'), { status: 400 });
+  try {
+    const meta = JSON.parse(await fsp.readFile(metaPath(id), 'utf8'));
+    if (!fs.existsSync(path.join(wsDir(id), '.git'))) throw new Error('missing');
+    return meta;
+  } catch {
+    throw Object.assign(new Error('workspace not found — call ensure first'), { status: 404 });
+  }
+}
+
+async function ensureBaseRepo(repo) {
+  const dir = path.join(REPOS, repo.key);
+  if (fs.existsSync(path.join(dir, '.git'))) return dir;
+  if (!GITHUB_TOKEN) throw Object.assign(new Error('runner has no ANVIL_GITHUB_TOKEN'), { status: 500 });
+  const tmp = `${dir}.tmp-${Date.now()}`;
+  const r = await gitNet(REPOS, ['clone', '--no-tags', repo.url, tmp], 600_000);
+  if (r.code !== 0) {
+    await fsp.rm(tmp, { recursive: true, force: true });
+    throw Object.assign(new Error(`clone failed: ${r.stderr.slice(-800)}`), { status: 502 });
+  }
+  await fsp.rename(tmp, dir);
+  // Symlinked node_modules are not matched by `node_modules/` in .gitignore.
+  await fsp.appendFile(path.join(dir, '.git', 'info', 'exclude'), '\nnode_modules\n*.tsbuildinfo.anvil\n');
+  return dir;
+}
+
+async function fetchBase(baseDir, repo, branch) {
+  await assertSafeGitConfig(baseDir);
+  const r = await gitNet(baseDir, ['fetch', '--no-tags', repo.url, `+refs/heads/${branch}:refs/remotes/origin/${branch}`]);
+  if (r.code !== 0) throw Object.assign(new Error(`fetch failed: ${r.stderr.slice(-800)}`), { status: 502 });
+}
+
+async function ensureWorkspace(body) {
+  const id = String(body.workspaceId || '');
+  if (!isValidWorkspaceId(id)) throw Object.assign(new Error('invalid workspaceId'), { status: 400 });
+  const repo = parseGithubUrl(body.repoUrl);
+  const baseBranch = String(body.baseBranch || 'main');
+  const branch = String(body.branch || `anvil/${id}`);
+  if (!isValidBranchName(baseBranch) || !isValidBranchName(branch) || !branch.startsWith('anvil/')) {
+    throw Object.assign(new Error('invalid branch (must be anvil/*)'), { status: 400 });
+  }
+  return withLock(`repo:${repo.key}`, async () => {
+    const dir = wsDir(id);
+    let created = false;
+    if (!fs.existsSync(path.join(dir, '.git'))) {
+      const baseDir = await ensureBaseRepo(repo);
+      await fetchBase(baseDir, repo, baseBranch);
+      await git(baseDir, ['worktree', 'prune']);
+      const hasLocal = (await git(baseDir, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`])).code === 0;
+      if (!hasLocal) {
+        // Session branch may exist remotely (workspace volume lost) — recover it.
+        const rf = await gitNet(baseDir, ['fetch', '--no-tags', repo.url, `+refs/heads/${branch}:refs/heads/${branch}`]);
+        if (rf.code !== 0) {
+          await gitOk(baseDir, ['branch', branch, `refs/remotes/origin/${baseBranch}`]);
+        }
+      }
+      await gitOk(baseDir, ['worktree', 'add', dir, branch], { timeoutMs: 300_000 });
+      created = true;
+    }
+    const meta = {
+      workspaceId: id,
+      repoUrl: repo.url,
+      repoKey: repo.key,
+      baseBranch,
+      branch,
+      depsDir: String(body.depsDir || (fs.existsSync(path.join(dir, 'apps/web/package-lock.json')) ? 'apps/web' : '.')),
+      createdAt: new Date().toISOString(),
+    };
+    if (!created && fs.existsSync(metaPath(id))) {
+      Object.assign(meta, JSON.parse(await fsp.readFile(metaPath(id), 'utf8')));
+    }
+    await fsp.writeFile(metaPath(id), JSON.stringify(meta, null, 2));
+    await linkDeps(meta).catch(() => {});
+    if (body.prepareDeps !== false) startDepsInstall(meta).catch(() => {});
+    return { created, ...(await workspaceStatus(meta)) };
+  });
+}
+
+// ---- dependencies cache (shared node_modules keyed by lockfile) ---------------
+const depsJobs = new Map();
+
+function depsKeyFor(meta) {
+  const lock = path.join(wsDir(meta.workspaceId), meta.depsDir, 'package-lock.json');
+  if (!fs.existsSync(lock)) return null;
+  return crypto.createHash('sha256').update(fs.readFileSync(lock)).digest('hex').slice(0, 16);
+}
+
+function depsState(meta) {
+  const key = depsKeyFor(meta);
+  if (!key) return { state: 'none' };
+  const dir = path.join(CACHE, 'deps', key);
+  if (fs.existsSync(path.join(dir, '.ready'))) return { state: 'ready', key };
+  const job = depsJobs.get(key);
+  if (job) return { state: job.state, key, log: job.log?.slice(-2000) };
+  return { state: 'missing', key };
+}
+
+async function linkDeps(meta) {
+  const st = depsState(meta);
+  if (st.state !== 'ready') return false;
+  const link = path.join(wsDir(meta.workspaceId), meta.depsDir, 'node_modules');
+  const target = path.join(CACHE, 'deps', st.key, 'node_modules');
+  try {
+    const cur = await fsp.readlink(link);
+    if (cur === target) return true;
+    await fsp.unlink(link);
+  } catch {
+    if (fs.existsSync(link)) return false; // real dir created by the agent; leave it
+  }
+  await fsp.symlink(target, link);
+  return true;
+}
+
+async function startDepsInstall(meta) {
+  const st = depsState(meta);
+  if (st.state === 'ready' || st.state === 'installing' || st.state === 'none') return st;
+  const key = st.key;
+  const job = { state: 'installing', log: '' };
+  depsJobs.set(key, job);
+  (async () => {
+    const src = path.join(wsDir(meta.workspaceId), meta.depsDir);
+    const dir = path.join(CACHE, 'deps', key);
+    await fsp.rm(dir, { recursive: true, force: true });
+    await fsp.mkdir(dir, { recursive: true });
+    for (const f of ['package.json', 'package-lock.json']) await fsp.copyFile(path.join(src, f), path.join(dir, f));
+    if (fs.existsSync(path.join(src, 'prisma'))) await fsp.cp(path.join(src, 'prisma'), path.join(dir, 'prisma'), { recursive: true });
+    const env = sandboxEnv({ NODE_OPTIONS: '--max-old-space-size=1024' });
+    const r = await withExecSlot(() =>
+      run('npm', ['ci', '--legacy-peer-deps', '--no-audit', '--no-fund'], { cwd: dir, env, timeoutMs: 1_500_000 }),
+    );
+    job.log += r.stdout.slice(-4000) + r.stderr.slice(-4000);
+    if (r.code !== 0) {
+      job.state = 'error';
+      return;
+    }
+    if (fs.existsSync(path.join(dir, 'prisma', 'schema.prisma'))) {
+      const g = await run('npx', ['--no-install', 'prisma', 'generate', '--schema', 'prisma/schema.prisma'], { cwd: dir, env, timeoutMs: 300_000 });
+      job.log += g.stdout.slice(-2000) + g.stderr.slice(-2000);
+      if (g.code === 0) await fsp.writeFile(path.join(dir, '.prisma-schema-sha'), schemaSha(path.join(dir, 'prisma', 'schema.prisma')));
+    }
+    await fsp.writeFile(path.join(dir, '.ready'), new Date().toISOString());
+    job.state = 'ready';
+  })().catch((e) => {
+    job.state = 'error';
+    job.log += String(e?.stack || e);
+  });
+  return { state: 'installing', key };
+}
+
+function schemaSha(file) {
+  try {
+    return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  } catch {
+    return '';
+  }
+}
+
+// ---- git status / diff ----------------------------------------------------------
+async function mergeBase(meta) {
+  const dir = wsDir(meta.workspaceId);
+  const r = await git(dir, ['merge-base', 'HEAD', `refs/remotes/origin/${meta.baseBranch}`]);
+  return r.code === 0 ? r.stdout.trim() : '';
+}
+
+/** Stage everything so untracked files show up in diffs and tree hashes. */
+async function stageAll(dir) {
+  await gitOk(dir, ['add', '-A']);
+}
+
+async function changedFiles(meta) {
+  const dir = wsDir(meta.workspaceId);
+  await stageAll(dir);
+  const mb = await mergeBase(meta);
+  const out = await gitOk(dir, ['diff', '--cached', '--name-status', '--no-renames', mb || 'HEAD']);
+  return out
+    .split('\n')
+    .filter(Boolean)
+    .map((l) => {
+      const [status, ...rest] = l.split('\t');
+      return { status, path: rest.join('\t') };
+    });
+}
+
+async function workspaceStatus(meta) {
+  const dir = wsDir(meta.workspaceId);
+  const head = (await gitOk(dir, ['rev-parse', 'HEAD'])).trim();
+  const porcelain = await gitOk(dir, ['status', '--porcelain']);
+  const uncommitted = porcelain.split('\n').filter(Boolean).length;
+  const files = await changedFiles(meta);
+  const tree = (await gitOk(dir, ['write-tree'])).trim();
+  const mb = await mergeBase(meta);
+  let behind = null;
+  let ahead = null;
+  const lr = await git(dir, ['rev-list', '--left-right', '--count', `refs/remotes/origin/${meta.baseBranch}...HEAD`]);
+  if (lr.code === 0) {
+    const [b, a] = lr.stdout.trim().split(/\s+/).map(Number);
+    behind = b;
+    ahead = a;
+  }
+  return {
+    workspaceId: meta.workspaceId,
+    repoUrl: meta.repoUrl,
+    branch: meta.branch,
+    baseBranch: meta.baseBranch,
+    head,
+    tree,
+    mergeBase: mb,
+    ahead,
+    behind,
+    uncommitted,
+    changedFiles: files,
+    deps: depsState(meta),
+  };
+}
+
+async function commitAll(meta, message, author = {}) {
+  const dir = wsDir(meta.workspaceId);
+  await stageAll(dir);
+  const quiet = await git(dir, ['diff', '--cached', '--quiet']);
+  if (quiet.code === 0) return { committed: false, head: (await gitOk(dir, ['rev-parse', 'HEAD'])).trim() };
+  const name = String(author.name || 'Etholys ANVIL').slice(0, 80).replace(/[<>\n]/g, '');
+  const email = String(author.email || 'anvil@etholys.com').slice(0, 120).replace(/[<>\n\s]/g, '');
+  await gitOk(dir, [
+    '-c', `user.name=${name}`,
+    '-c', `user.email=${email}`,
+    'commit', '--no-verify', '-q', '-m', String(message || 'anvil: work in progress').slice(0, 2000),
+  ]);
+  return { committed: true, head: (await gitOk(dir, ['rev-parse', 'HEAD'])).trim() };
+}
+
+// ---- tools ----------------------------------------------------------------------
+function guardPath(meta, rel, { write = false } = {}) {
+  const root = wsDir(meta.workspaceId);
+  const r = resolveInside(root, rel);
+  if (r.rel !== '.' && isDeniedPath(r.rel)) {
+    throw Object.assign(new Error(`path not allowed: ${r.rel}`), { status: 403 });
+  }
+  if (write && r.rel === '.') throw Object.assign(new Error('path required'), { status: 400 });
+  // Reject symlinks escaping the workspace.
+  try {
+    const real = fs.realpathSync(r.abs);
+    if (real !== root && !real.startsWith(root + path.sep)) {
+      throw Object.assign(new Error('path resolves outside workspace'), { status: 403 });
+    }
+  } catch (e) {
+    if (e.status) throw e;
+  }
+  return r;
+}
+
+async function readFileTool(meta, body) {
+  const { abs, rel } = guardPath(meta, body.path);
+  const st = await fsp.stat(abs).catch(() => null);
+  if (!st) throw Object.assign(new Error(`file not found: ${rel}`), { status: 404 });
+  if (st.isDirectory()) throw Object.assign(new Error(`is a directory: ${rel}`), { status: 400 });
+  if (st.size > MAX_READ_BYTES) throw Object.assign(new Error(`file too large (${st.size} bytes)`), { status: 413 });
+  const buf = await fsp.readFile(abs);
+  if (buf.subarray(0, 8000).includes(0)) throw Object.assign(new Error('binary file'), { status: 415 });
+  const lines = buf.toString('utf8').split('\n');
+  const offset = Math.max(1, Number(body.offset) || 1);
+  const limit = Math.min(2000, Math.max(1, Number(body.limit) || 800));
+  const slice = lines.slice(offset - 1, offset - 1 + limit);
+  return {
+    path: rel,
+    totalLines: lines.length,
+    offset,
+    returnedLines: slice.length,
+    content: slice.map((l, i) => `${String(offset + i).padStart(6)}|${l}`).join('\n'),
+  };
+}
+
+async function writeFileTool(meta, body) {
+  const { abs, rel } = guardPath(meta, body.path, { write: true });
+  const content = String(body.content ?? '');
+  if (Buffer.byteLength(content) > MAX_READ_BYTES) throw Object.assign(new Error('content too large'), { status: 413 });
+  const existed = fs.existsSync(abs);
+  await fsp.mkdir(path.dirname(abs), { recursive: true });
+  await fsp.writeFile(abs, content);
+  return { ok: true, path: rel, created: !existed, bytes: Buffer.byteLength(content) };
+}
+
+async function editFileTool(meta, body) {
+  const { abs, rel } = guardPath(meta, body.path, { write: true });
+  const cur = await fsp.readFile(abs, 'utf8').catch(() => null);
+  if (cur == null) throw Object.assign(new Error(`file not found: ${rel}`), { status: 404 });
+  const { content, replacements } = applyStrReplace(cur, body.old_string, String(body.new_string ?? ''), body.replace_all === true);
+  await fsp.writeFile(abs, content);
+  return { ok: true, path: rel, replacements };
+}
+
+async function deleteFileTool(meta, body) {
+  const { abs, rel } = guardPath(meta, body.path, { write: true });
+  const st = await fsp.stat(abs).catch(() => null);
+  if (!st) throw Object.assign(new Error(`file not found: ${rel}`), { status: 404 });
+  if (st.isDirectory()) throw Object.assign(new Error('refusing to delete directories'), { status: 400 });
+  await fsp.unlink(abs);
+  return { ok: true, path: rel, deleted: true };
+}
+
+async function listDirTool(meta, body) {
+  const { abs, rel } = guardPath(meta, body.path || '.');
+  const depth = Math.min(4, Math.max(1, Number(body.depth) || 1));
+  const entries = [];
+  async function walk(dir, prefix, d) {
+    if (entries.length >= 600) return;
+    const items = await fsp.readdir(dir, { withFileTypes: true }).catch(() => []);
+    items.sort((a, b) => a.name.localeCompare(b.name));
+    for (const it of items) {
+      if (it.name === '.git' || it.name === 'node_modules' || it.name === '.next') continue;
+      const p = prefix ? `${prefix}/${it.name}` : it.name;
+      const isDir = it.isDirectory();
+      entries.push(isDir ? `${p}/` : p);
+      if (entries.length >= 600) return;
+      if (isDir && d < depth) await walk(path.join(dir, it.name), p, d + 1);
+    }
+  }
+  await walk(abs, rel === '.' ? '' : rel, 1);
+  return { path: rel, entries, truncated: entries.length >= 600 };
+}
+
+const RG_EXCLUDES = ['--hidden', '-g', '!.git', '-g', '!node_modules', '-g', '!.next', '-g', '!.env', '-g', '!.env.*', '-g', '!*.pem', '-g', '!*.key'];
+
+async function globTool(meta, body) {
+  const { abs, rel } = guardPath(meta, body.path || '.');
+  const pattern = String(body.pattern || '');
+  if (!pattern) throw Object.assign(new Error('pattern required'), { status: 400 });
+  const r = await run('rg', ['--files', ...RG_EXCLUDES, '-g', pattern, '.'], { cwd: abs, timeoutMs: 30_000 });
+  const files = r.stdout
+    .split('\n')
+    .filter(Boolean)
+    .map((f) => (rel === '.' ? f.replace(/^\.\//, '') : `${rel}/${f.replace(/^\.\//, '')}`))
+    .sort();
+  return { pattern, files: files.slice(0, 300), total: files.length, truncated: files.length > 300 };
+}
+
+async function grepTool(meta, body) {
+  const { abs, rel } = guardPath(meta, body.path || '.');
+  const pattern = String(body.pattern || '');
+  if (!pattern) throw Object.assign(new Error('pattern required'), { status: 400 });
+  const args = ['--line-number', '--no-heading', '--color', 'never', '--max-columns', '300', '--max-count', '40', ...RG_EXCLUDES];
+  if (body.case_insensitive) args.push('-i');
+  if (body.glob) args.push('-g', String(body.glob));
+  const ctx = Math.min(5, Math.max(0, Number(body.context) || 0));
+  if (ctx) args.push('-C', String(ctx));
+  if (body.files_only) args.push('-l');
+  args.push('-e', pattern, '.');
+  const r = await run('rg', args, { cwd: abs, timeoutMs: 30_000 });
+  if (r.code > 1) throw Object.assign(new Error(r.stderr.slice(0, 500) || 'rg failed'), { status: 400 });
+  const max = Math.min(400, Math.max(1, Number(body.max_results) || 150));
+  let lines = r.stdout.split('\n').filter(Boolean);
+  const total = lines.length;
+  lines = lines.slice(0, max).map((l) => {
+    const s = l.replace(/^\.\//, '');
+    return rel === '.' ? s : `${rel}/${s}`;
+  });
+  return { pattern, matches: lines.join('\n'), totalLines: total, truncated: total > max };
+}
+
+async function execTool(meta, body) {
+  const command = String(body.command || '').trim();
+  if (!command) throw Object.assign(new Error('command required'), { status: 400 });
+  if (command.length > 8000) throw Object.assign(new Error('command too long'), { status: 400 });
+  const { abs } = guardPath(meta, body.cwd || '.');
+  const timeoutMs = Math.min(EXEC_MAX_MS, Math.max(1000, Number(body.timeoutMs) || EXEC_DEFAULT_MS));
+  await linkDeps(meta).catch(() => {});
+  const r = await withExecSlot(() => run('bash', ['-c', command], { cwd: abs, timeoutMs, maxOut: 300_000 }));
+  const combined = (r.stdout + (r.stderr ? (r.stdout ? '\n' : '') + r.stderr : '')).trim();
+  const { text, truncated } = capOutput(combined, Math.min(120_000, Number(body.maxOutput) || 60_000));
+  return { exitCode: r.code, timedOut: r.timedOut, durationMs: r.durationMs, output: text, truncated };
+}
+
+async function diffTool(meta, body) {
+  const dir = wsDir(meta.workspaceId);
+  await stageAll(dir);
+  const mb = (await mergeBase(meta)) || 'HEAD';
+  const args = ['diff', '--cached', '--no-color', '--no-renames', mb];
+  if (body.path) {
+    const { rel } = guardPath(meta, body.path);
+    args.push('--', rel);
+  }
+  const stat = await gitOk(dir, [...args.slice(0, 5), '--stat', ...args.slice(5)]);
+  const patch = body.statOnly ? '' : await gitOk(dir, args);
+  const { text, truncated } = capOutput(patch, Math.min(400_000, Number(body.maxBytes) || 200_000));
+  return { base: mb, stat, patch: text, truncated, files: await changedFiles(meta) };
+}
+
+const TS_ERROR_RE = /^(.+?)\((\d+),(\d+)\): error (TS\d+): (.*)$/;
+
+async function verifyTool(meta, body) {
+  const st = depsState(meta);
+  if (st.state === 'none') {
+    return { ok: false, pending: false, log: 'no package-lock.json in depsDir — cannot typecheck', changedFiles: [] };
+  }
+  if (st.state !== 'ready') {
+    await startDepsInstall(meta);
+    return {
+      ok: false,
+      pending: true,
+      log: `dependencies ${st.state === 'error' ? 'failed — retrying install' : 'installing'} (first run takes ~3-8 min). Retry verify shortly.\n${st.log || ''}`,
+      changedFiles: [],
+    };
+  }
+  await linkDeps(meta);
+  const dir = wsDir(meta.workspaceId);
+  const proj = path.join(dir, meta.depsDir);
+  const depsRoot = path.join(CACHE, 'deps', st.key);
+  const env = sandboxEnv({ NODE_OPTIONS: '--max-old-space-size=2048' });
+
+  // Regenerate Prisma client if this workspace changed the schema.
+  const wsSchema = path.join(proj, 'prisma', 'schema.prisma');
+  if (fs.existsSync(wsSchema)) {
+    const want = schemaSha(wsSchema);
+    const have = await fsp.readFile(path.join(depsRoot, '.prisma-schema-sha'), 'utf8').catch(() => '');
+    if (want && want !== have) {
+      await run('npx', ['--no-install', 'prisma', 'generate', '--schema', wsSchema], { cwd: depsRoot, env, timeoutMs: 300_000 });
+      await fsp.writeFile(path.join(depsRoot, '.prisma-schema-sha'), want);
+    }
+  }
+
+  const tsc = path.join(depsRoot, 'node_modules', 'typescript', 'bin', 'tsc');
+  const buildInfo = path.join(CACHE, 'tsbuild', `${meta.workspaceId}.tsbuildinfo`);
+  const r = await withExecSlot(() =>
+    run('node', [tsc, '--noEmit', '-p', 'tsconfig.json', '--incremental', '--tsBuildInfoFile', buildInfo, '--pretty', 'false'], {
+      cwd: proj,
+      env,
+      timeoutMs: 900_000,
+      maxOut: 2_000_000,
+    }),
+  );
+  const out = `${r.stdout}\n${r.stderr}`;
+  const prefix = meta.depsDir === '.' ? '' : `${meta.depsDir}/`;
+  const errors = [];
+  for (const line of out.split('\n')) {
+    const m = line.match(TS_ERROR_RE);
+    if (m) errors.push({ file: prefix + m[1].replace(/\\/g, '/'), line: Number(m[2]), code: m[4], message: m[5].slice(0, 300) });
+  }
+  const files = await changedFiles(meta);
+  const changedSet = new Set(files.filter((f) => f.status !== 'D').map((f) => f.path));
+  const errorsInChanged = errors.filter((e) => changedSet.has(e.file));
+  const crashed = r.timedOut || (r.code !== 0 && errors.length === 0);
+  const ok = !crashed && errorsInChanged.length === 0;
+  const tree = (await gitOk(dir, ['write-tree'])).trim();
+  const head = (await gitOk(dir, ['rev-parse', 'HEAD'])).trim();
+  const summary = [
+    `tsc exit=${r.code}${r.timedOut ? ' (timeout)' : ''} in ${Math.round(r.durationMs / 1000)}s`,
+    `errors total=${errors.length} · in changed files=${errorsInChanged.length} · changed files=${changedSet.size}`,
+    ...errorsInChanged.slice(0, 60).map((e) => `${e.file}:${e.line} ${e.code} ${e.message}`),
+    errors.length > errorsInChanged.length ? `(${errors.length - errorsInChanged.length} pre-existing errors outside changed files ignored)` : '',
+    crashed ? capOutput(out, 6000).text : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+  return {
+    ok,
+    pending: false,
+    exitCode: r.code,
+    timedOut: r.timedOut,
+    totalErrors: errors.length,
+    errorsInChanged,
+    changedFiles: [...changedSet],
+    tree,
+    head,
+    log: summary,
+  };
+}
+
+async function syncBaseTool(meta, body) {
+  const dir = wsDir(meta.workspaceId);
+  const repo = parseGithubUrl(meta.repoUrl);
+  await commitAll(meta, body.message || 'anvil: checkpoint before syncing base', body.author);
+  await fetchBase(path.join(REPOS, meta.repoKey), repo, meta.baseBranch);
+  const before = (await gitOk(dir, ['rev-parse', 'HEAD'])).trim();
+  const m = await git(dir, ['-c', 'user.name=Etholys ANVIL', '-c', 'user.email=anvil@etholys.com', 'merge', '--no-edit', `refs/remotes/origin/${meta.baseBranch}`]);
+  if (m.code !== 0) {
+    const conflicts = (await git(dir, ['diff', '--name-only', '--diff-filter=U'])).stdout.split('\n').filter(Boolean);
+    await git(dir, ['merge', '--abort']);
+    return { ok: false, conflicts, log: (m.stdout + m.stderr).slice(-3000) };
+  }
+  const after = (await gitOk(dir, ['rev-parse', 'HEAD'])).trim();
+  return { ok: true, merged: before !== after, head: after, conflicts: [] };
+}
+
+async function pushTool(meta, body) {
+  if (!meta.branch.startsWith('anvil/')) throw Object.assign(new Error('only anvil/* branches can be pushed'), { status: 403 });
+  const dir = wsDir(meta.workspaceId);
+  await commitAll(meta, body.message || 'anvil: changes', body.author);
+  await assertSafeGitConfig(path.join(REPOS, meta.repoKey));
+  const repo = parseGithubUrl(meta.repoUrl);
+  const r = await gitNet(dir, ['push', '--no-verify', repo.url, `HEAD:refs/heads/${meta.branch}`]);
+  if (r.code !== 0) throw Object.assign(new Error(`push failed: ${r.stderr.slice(-1200)}`), { status: 502 });
+  return { ok: true, branch: meta.branch, head: (await gitOk(dir, ['rev-parse', 'HEAD'])).trim() };
+}
+
+async function removeWorkspace(meta) {
+  const baseDir = path.join(REPOS, meta.repoKey);
+  await commitAll(meta, 'anvil: final checkpoint before removing workspace').catch(() => {});
+  await git(baseDir, ['worktree', 'remove', '--force', wsDir(meta.workspaceId)]);
+  await fsp.rm(metaPath(meta.workspaceId), { force: true });
+  return { ok: true, removed: meta.workspaceId, branchKept: meta.branch };
+}
+
+const ACTIONS = {
+  status: (m) => workspaceStatus(m),
+  read: readFileTool,
+  write: writeFileTool,
+  edit: editFileTool,
+  delete: deleteFileTool,
+  list: listDirTool,
+  glob: globTool,
+  grep: grepTool,
+  exec: execTool,
+  diff: diffTool,
+  verify: verifyTool,
+  commit: async (m, b) => commitAll(m, b.message, b.author),
+  'sync-base': syncBaseTool,
+  push: pushTool,
+  deps: async (m) => startDepsInstall(m),
+  remove: (m) => removeWorkspace(m),
+};
+const MUTATING = new Set(['write', 'edit', 'delete', 'commit', 'sync-base', 'push', 'remove', 'verify', 'status', 'diff']);
+
+// ---- http -----------------------------------------------------------------------
+function authOk(req) {
+  const h = String(req.headers.authorization || '');
+  const token = h.startsWith('Bearer ') ? h.slice(7) : '';
+  const a = Buffer.from(token);
+  const b = Buffer.from(RUNNER_SECRET);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function send(res, status, body) {
+  const s = JSON.stringify(body);
+  res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(s) });
+  res.end(s);
+}
+
+async function readBody(req) {
+  let size = 0;
+  const chunks = [];
+  for await (const c of req) {
+    size += c.length;
+    if (size > MAX_BODY) throw Object.assign(new Error('body too large'), { status: 413 });
+    chunks.push(c);
+  }
+  if (!chunks.length) return {};
+  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url || '/', 'http://runner');
+  try {
+    if (req.method === 'GET' && url.pathname === '/health') {
+      return send(res, 200, { ok: true, version: VERSION, github: !!GITHUB_TOKEN });
+    }
+    if (!authOk(req)) return send(res, 401, { error: 'unauthorized' });
+    if (req.method !== 'POST') return send(res, 405, { error: 'POST only' });
+    const body = await readBody(req);
+
+    if (url.pathname === '/v1/workspaces/ensure') {
+      return send(res, 200, await ensureWorkspace(body));
+    }
+    const m = url.pathname.match(/^\/v1\/workspaces\/([A-Za-z0-9_-]+)\/([a-z-]+)$/);
+    if (!m || !ACTIONS[m[2]]) return send(res, 404, { error: 'not found' });
+    const meta = await loadMeta(m[1]);
+    const fn = () => ACTIONS[m[2]](meta, body);
+    const result = MUTATING.has(m[2]) ? await withLock(`ws:${meta.workspaceId}`, fn) : await fn();
+    return send(res, 200, result);
+  } catch (e) {
+    const status = Number(e?.status) || (e instanceof SyntaxError ? 400 : 500);
+    if (status >= 500) console.error('[anvil-runner]', req.method, url.pathname, e?.stack || e);
+    return send(res, status, { error: String(e?.message || e).slice(0, 2000) });
+  }
+});
+
+server.requestTimeout = 0;
+server.headersTimeout = 60_000;
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`[anvil-runner] v${VERSION} listening on :${PORT} (github token: ${GITHUB_TOKEN ? 'yes' : 'no'})`);
+});

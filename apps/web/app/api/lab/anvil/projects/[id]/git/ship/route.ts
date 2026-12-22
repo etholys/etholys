@@ -2,10 +2,12 @@ export const dynamic = 'force-dynamic';
 
 import { NextResponse } from 'next/server';
 import { requireAnvilAccess, canAccessProject } from '@/lib/lab-anvil/access';
+import { prisma } from '@/lib/prisma';
 import {
   openPullRequestFromProject,
   triggerContaboDeploy,
 } from '@/lib/lab-anvil/git-sync';
+import { evaluatePublishGate } from '@/lib/lab-anvil/safety/publish-gate';
 
 type Ctx = { params: Promise<{ id: string }> };
 
@@ -32,6 +34,30 @@ export async function POST(req: Request, ctx: Ctx) {
 
   const body = await req.json().catch(() => ({}));
   const skipPr = body.skipPr === true || body.createPr === false;
+  const verifyOverride = body.verifyOverride === true;
+  const allowMigrations = body.allowMigrations === true;
+
+  const agent = await prisma.labAnvilAgent.findUnique({
+    where: { projectId },
+    select: { memoryJson: true },
+  });
+  const memory = agent?.memoryJson;
+  const verifyPassed =
+    memory &&
+    typeof memory === 'object' &&
+    !Array.isArray(memory) &&
+    (memory as { lastVerify?: { ok?: boolean } }).lastVerify?.ok === true;
+
+  const gate = await evaluatePublishGate({
+    projectId,
+    isOwner: access.isOwner,
+    verifyPassed: !!verifyPassed,
+    verifyOverridden: verifyOverride,
+    shipIncludesMigrations: allowMigrations,
+  });
+  if (!gate.ok && body.force !== true) {
+    return NextResponse.json({ error: 'Ship bloqueado', gate }, { status: 400 });
+  }
 
   try {
     let pr: Awaited<ReturnType<typeof openPullRequestFromProject>> | null = null;
@@ -50,10 +76,11 @@ export async function POST(req: Request, ctx: Ctx) {
       projectId,
       prUrl: pr?.prUrl,
       branch: typeof body.branch === 'string' ? body.branch : pr?.branch || 'main',
-      note: typeof body.note === 'string' ? body.note : undefined,
+      note: typeof body.note === 'string' ? body.note : gate.snapshotNote,
+      allowMigrations,
     });
 
-    return NextResponse.json({ pr, deploy });
+    return NextResponse.json({ gate, pr, deploy });
   } catch (e) {
     return NextResponse.json(
       { error: e instanceof Error ? e.message : 'Erro no ship' },

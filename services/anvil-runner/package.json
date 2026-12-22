@@ -1,0 +1,14 @@
+{
+  "name": "anvil-runner",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Isolated git workspaces + tool API for the Etholys Lab ANVIL agent",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

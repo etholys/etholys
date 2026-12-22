@@ -27,6 +27,7 @@ export async function POST(req: Request, ctx: Ctx) {
 
   const body = await req.json();
   const content = String(body.content || body.message || '').trim();
+  const modelSelection = String(body.modelSelection || body.model || 'auto').trim() || 'auto';
   if (!content) {
     return NextResponse.json({ error: 'Mensagem vazia' }, { status: 400 });
   }
@@ -36,6 +37,7 @@ export async function POST(req: Request, ctx: Ctx) {
       sessionId,
       userMessage: content,
       userId: access.userId,
+      modelSelection,
     });
     return NextResponse.json(result);
   } catch (e: unknown) {
