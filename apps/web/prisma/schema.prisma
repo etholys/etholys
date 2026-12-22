@@ -4440,6 +4440,9 @@ model LabAthenaMessage {
   role          String
   content       String        @db.Text
   searchQueries Json?
+  /// Modelo que respondeu (assistant). Em modo Auto difere de LabAthenaChat.modelId.
+  modelId       String?
+  effort        String?
   createdAt     DateTime      @default(now())
   chat          LabAthenaChat @relation(fields: [chatId], references: [id], onDelete: Cascade)
 

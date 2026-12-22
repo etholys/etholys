@@ -2,11 +2,14 @@
 
 import { useApp } from '@/app/providers';
 import { AthenaMarkdown } from '@/components/lab/AthenaMarkdown';
+import { AUTO_REASON_LABELS, type AutoReason } from '@/lib/lab-athena/auto-route';
 import {
   ASSISTANT_MODELS,
+  AUTO_MODEL_ID,
   EFFORT_LABELS,
   clampEffort,
   findAssistantModel,
+  isAutoModel,
   type AssistantModel,
   type EffortId,
 } from '@/lib/lab-athena/models';
@@ -39,6 +42,18 @@ type Msg = {
   role: 'user' | 'assistant';
   content: string;
   searchQueries: string[];
+  modelId?: string | null;
+  effort?: string | null;
+  reason?: AutoReason | null;
+};
+
+type StoredMessage = {
+  id: string;
+  role: string;
+  content: string;
+  searchQueries: unknown;
+  modelId?: string | null;
+  effort?: string | null;
 };
 
 const COPY: Record<Locale, Record<string, string>> = {
@@ -49,7 +64,10 @@ const COPY: Record<Locale, Record<string, string>> = {
     chats: 'Conversas',
     placeholder: 'Escreva uma mensagem…',
     greeting: 'Como posso ajudar?',
-    hint: 'Assistente interno. Em baixo escolhes o modelo — Claude ou Gemini — e o esforço.',
+    hint: 'Assistente interno. Em Auto, a Athena escolhe o modelo Claude ou Gemini e o esforço para cada pedido. Também podes fixar um modelo.',
+    auto: 'Auto',
+    autoBlurb: 'Escolhe Claude ou Gemini e o esforço conforme a tarefa',
+    autoSub: 'Por tarefa',
     web: 'Pesquisa web',
     searched: 'Pesquisou na web',
     searching: 'A pesquisar na web…',
@@ -77,7 +95,10 @@ const COPY: Record<Locale, Record<string, string>> = {
     chats: 'Conversaciones',
     placeholder: 'Escribe un mensaje…',
     greeting: '¿En qué puedo ayudar?',
-    hint: 'Asistente interno. Abajo eliges el modelo — Claude o Gemini — y el esfuerzo.',
+    hint: 'Asistente interno. En Auto, Athena elige el modelo Claude o Gemini y el esfuerzo para cada pedido. También puedes fijar un modelo.',
+    auto: 'Auto',
+    autoBlurb: 'Elige Claude o Gemini y el esfuerzo según la tarea',
+    autoSub: 'Por tarea',
     web: 'Búsqueda web',
     searched: 'Buscó en la web',
     searching: 'Buscando en la web…',
@@ -105,7 +126,10 @@ const COPY: Record<Locale, Record<string, string>> = {
     chats: 'Chats',
     placeholder: 'Write a message…',
     greeting: 'How can I help?',
-    hint: 'Internal assistant. The control below picks the model — Claude or Gemini — and the effort.',
+    hint: 'Internal assistant. In Auto, Athena picks the Claude or Gemini model and the effort for each request. You can also pin a model.',
+    auto: 'Auto',
+    autoBlurb: 'Picks Claude or Gemini and the effort to fit the task',
+    autoSub: 'Per task',
     web: 'Web search',
     searched: 'Searched the web',
     searching: 'Searching the web…',
@@ -177,7 +201,7 @@ export default function AthenaApp() {
   const [draft, setDraft] = useState('');
   const [streaming, setStreaming] = useState(false);
   const [error, setError] = useState('');
-  const [modelId, setModelId] = useState('claude-sonnet-5-5');
+  const [modelId, setModelId] = useState(AUTO_MODEL_ID);
   const [effort, setEffort] = useState<EffortId>('medium');
   const [webSearch, setWebSearch] = useState(true);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -190,7 +214,9 @@ export default function AthenaApp() {
   const scroller = useRef<HTMLDivElement | null>(null);
   const box = useRef<HTMLTextAreaElement | null>(null);
 
+  const auto = isAutoModel(modelId);
   const model = findAssistantModel(modelId) ?? ASSISTANT_MODELS[2];
+  const selectedId = auto ? AUTO_MODEL_ID : model.id;
   const effortLabel = EFFORT_LABELS[effort][locale];
 
   const load = useCallback(async () => {
@@ -208,7 +234,7 @@ export default function AthenaApp() {
     const savedModel = window.localStorage.getItem('athena-model');
     const savedEffort = window.localStorage.getItem('athena-effort');
     const savedWeb = window.localStorage.getItem('athena-web');
-    if (savedModel && findAssistantModel(savedModel)) setModelId(savedModel);
+    if (savedModel && (isAutoModel(savedModel) || findAssistantModel(savedModel))) setModelId(savedModel);
     if (savedEffort) setEffort(clampEffort(findAssistantModel(savedModel) ?? model, savedEffort));
     if (savedWeb === '0') setWebSearch(false);
     // O modelo inicial só precisa da leitura do browser uma vez.
@@ -220,7 +246,7 @@ export default function AthenaApp() {
   }, [messages, streaming]);
 
   useEffect(() => {
-    if (!ready) return;
+    if (!ready || isAutoModel(modelId)) return;
     const current = findAssistantModel(modelId);
     const ok = current && (current.provider === 'anthropic' ? providers.anthropic : providers.gemini);
     if (ok) return;
@@ -268,15 +294,21 @@ export default function AthenaApp() {
     const data = await response.json();
     const chat = data.chat as ChatSummary;
     setMessages(
-      (data.messages || []).map((message: { id: string; role: string; content: string; searchQueries: unknown }) => ({
+      (data.messages || []).map((message: StoredMessage) => ({
         id: message.id,
         role: message.role === 'assistant' ? 'assistant' : 'user',
         content: message.content,
         searchQueries: asQueries(message.searchQueries),
+        modelId: message.modelId,
+        effort: message.effort,
       })),
     );
-    const chosen = findAssistantModel(chat.modelId) ?? model;
-    remember(chosen.id, clampEffort(chosen, chat.effort), chat.webSearch);
+    if (isAutoModel(chat.modelId)) {
+      remember(AUTO_MODEL_ID, effort, chat.webSearch);
+    } else {
+      const chosen = findAssistantModel(chat.modelId) ?? model;
+      remember(chosen.id, clampEffort(chosen, chat.effort), chat.webSearch);
+    }
     if (chat.projectId) setProjectId(chat.projectId);
   }
 
@@ -305,7 +337,7 @@ export default function AthenaApp() {
     const controller = new AbortController();
     abortRef.current = controller;
     try {
-      const payload = { content, modelId: model.id, effort, webSearch, projectId };
+      const payload = { content, modelId: selectedId, effort, webSearch, projectId };
       const response = await fetch(activeId ? `/api/lab/athena/chats/${activeId}/messages` : '/api/lab/athena/chats', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -324,6 +356,14 @@ export default function AthenaApp() {
           if (typeof event.userMessageId === 'string') {
             setMessages((prev) => prev.map((message) => (message.id === userMsg.id ? { ...message, id: event.userMessageId as string } : message)));
           }
+        }
+        if (event.type === 'route' && typeof event.modelId === 'string') {
+          const routed = {
+            modelId: event.modelId,
+            effort: typeof event.effort === 'string' ? event.effort : null,
+            reason: typeof event.reason === 'string' ? (event.reason as AutoReason) : null,
+          };
+          setMessages((prev) => prev.map((message) => (message.id === pending ? { ...message, ...routed } : message)));
         }
         if (event.type === 'text' && typeof event.text === 'string') {
           const piece = event.text;
@@ -414,14 +454,16 @@ export default function AthenaApp() {
     if (projectId === id) setProjectId(null);
   }
 
-  function chooseModel(next: AssistantModel) {
-    const nextEffort = clampEffort(next, effort);
-    remember(next.id, nextEffort, webSearch);
+  function chooseModel(next: AssistantModel | null) {
+    const nextId = next ? next.id : AUTO_MODEL_ID;
+    const nextEffort = next ? clampEffort(next, effort) : effort;
+    remember(nextId, nextEffort, webSearch);
+    if (!next) setMenuOpen(false);
     if (activeId && !streaming) {
       void fetch(`/api/lab/athena/chats/${activeId}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ modelId: next.id, effort: nextEffort }),
+        body: JSON.stringify({ modelId: nextId, effort: nextEffort }),
       });
     }
   }
@@ -611,6 +653,7 @@ export default function AthenaApp() {
                       ) : streaming ? (
                         <p className="text-sm text-[#b7b2a8]">{message.searchQueries.length ? t.searching : '…'}</p>
                       ) : null}
+                      <AnswerCaption message={message} locale={locale} />
                     </div>
                   )}
                 </article>
@@ -655,7 +698,7 @@ export default function AthenaApp() {
                   title={t.web}
                   onClick={() => {
                     const next = !webSearch;
-                    remember(model.id, effort, next);
+                    remember(selectedId, effort, next);
                     if (activeId && !streaming) {
                       void fetch(`/api/lab/athena/chats/${activeId}`, {
                         method: 'PATCH',
@@ -674,8 +717,8 @@ export default function AthenaApp() {
                   onClick={() => setMenuOpen((open) => !open)}
                   className="rounded-lg px-2 py-1 text-left text-[13px] text-[#d9d4c8] hover:bg-white/5"
                 >
-                  <span className="block leading-tight">{model.label}</span>
-                  <span className="block text-[11px] text-[#8d887e]">{effortLabel}</span>
+                  <span className="block leading-tight">{auto ? t.auto : model.label}</span>
+                  <span className="block text-[11px] text-[#8d887e]">{auto ? t.autoSub : effortLabel}</span>
                 </button>
                 {streaming ? (
                   <button type="button" onClick={stop} className="flex h-8 w-8 items-center justify-center rounded-full bg-white text-black">
@@ -697,10 +740,21 @@ export default function AthenaApp() {
                   <button className="fixed inset-0 z-30 cursor-default" onClick={() => setMenuOpen(false)} aria-label="Fechar" />
                   <div className="absolute bottom-16 right-3 z-40 w-[320px] overflow-hidden rounded-2xl border border-white/10 bg-[#2a2926] shadow-2xl">
                     <div className="max-h-[360px] overflow-y-auto p-1.5">
+                      <button
+                        onClick={() => chooseModel(null)}
+                        disabled={!providers.anthropic && !providers.gemini}
+                        className="mb-1 flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-white/5 disabled:opacity-40"
+                      >
+                        <span className={`mt-1 h-2 w-2 rounded-full ${auto ? 'bg-[#c96442]' : 'bg-transparent'}`} />
+                        <span className="min-w-0">
+                          <span className="block text-sm">{t.auto}</span>
+                          <span className="block text-[12px] text-[#8d887e]">{t.autoBlurb}</span>
+                        </span>
+                      </button>
                       <ModelGroup
                         title="Claude"
                         models={ASSISTANT_MODELS.filter((item) => item.provider === 'anthropic' && item.generation === 'current')}
-                        current={model.id}
+                        current={selectedId}
                         locale={locale}
                         enabled={providerOk}
                         noKey={t.noKey}
@@ -709,7 +763,7 @@ export default function AthenaApp() {
                       <ModelGroup
                         title="Gemini"
                         models={ASSISTANT_MODELS.filter((item) => item.provider === 'gemini' && item.generation === 'current')}
-                        current={model.id}
+                        current={selectedId}
                         locale={locale}
                         enabled={providerOk}
                         noKey={t.noKey}
@@ -719,14 +773,14 @@ export default function AthenaApp() {
                       <ModelGroup
                         title=""
                         models={ASSISTANT_MODELS.filter((item) => item.generation === 'earlier')}
-                        current={model.id}
+                        current={selectedId}
                         locale={locale}
                         enabled={providerOk}
                         noKey={t.noKey}
                         onPick={chooseModel}
                       />
                     </div>
-                    <div className="border-t border-white/10 p-2">
+                    {!auto && <div className="border-t border-white/10 p-2">
                       <p className="px-1 pb-1 text-[11px] uppercase tracking-wide text-[#8d887e]">{t.effort}</p>
                       <div className="flex flex-wrap gap-1">
                         {model.efforts.map((id) => (
@@ -750,7 +804,7 @@ export default function AthenaApp() {
                           </button>
                         ))}
                       </div>
-                    </div>
+                    </div>}
                   </div>
                 </>
               )}
@@ -785,6 +839,18 @@ function SideButton({
       {label}
     </button>
   );
+}
+
+function AnswerCaption({ message, locale }: { message: Msg; locale: Locale }) {
+  const used = findAssistantModel(message.modelId);
+  if (!used) return null;
+  const effort = message.effort && message.effort in EFFORT_LABELS ? EFFORT_LABELS[message.effort as EffortId][locale] : null;
+  const parts = [
+    message.reason ? `Auto · ${AUTO_REASON_LABELS[message.reason][locale]}` : null,
+    used.label,
+    effort,
+  ].filter(Boolean);
+  return <p className="mt-1.5 text-[11px] text-[#8d887e]">{parts.join(' · ')}</p>;
 }
 
 function ModelGroup({

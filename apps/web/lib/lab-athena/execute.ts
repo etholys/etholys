@@ -1,8 +1,10 @@
 import 'server-only';
 
-import { LlmProviderError } from '@/lib/llm-client';
+import { hasGeminiApiKey } from '@/lib/gemini-client';
+import { hasLlmApiKey, LlmProviderError } from '@/lib/llm-client';
 import { prisma } from '@/lib/prisma';
-import { resolveModelChoice } from '@/lib/lab-athena/models';
+import { routeAthenaTurn, type AutoPick, type AutoReason } from '@/lib/lab-athena/auto-route';
+import { clampEffort, findAssistantModel, isAutoModel, resolveChatModel, resolveModelChoice } from '@/lib/lab-athena/models';
 import { buildAthenaSystemPrompt, coalesceTurns, titleFromMessage } from '@/lib/lab-athena/prompt';
 import { AthenaTurnError, streamAthenaCompletion } from '@/lib/lab-athena/run-turn';
 
@@ -30,7 +32,7 @@ export async function executeAthenaTurn(opts: {
     : null;
   if (opts.chatId && !existing) throw new AthenaTurnError('Conversa não encontrada.');
 
-  const choice = resolveModelChoice(opts.modelId || existing?.modelId, opts.effort || existing?.effort);
+  const choice = resolveChatModel(opts.modelId || existing?.modelId, opts.effort || existing?.effort);
   const webSearch = opts.webSearch ?? existing?.webSearch ?? true;
 
   let projectId = existing?.projectId ?? null;
@@ -47,7 +49,7 @@ export async function executeAthenaTurn(opts: {
     ? await prisma.labAthenaChat.update({
         where: { id: existing.id },
         data: {
-          modelId: choice.model.id,
+          modelId: choice.modelId,
           effort: choice.effort,
           webSearch,
           ...(existing.title === 'Nova conversa'
@@ -60,7 +62,7 @@ export async function executeAthenaTurn(opts: {
           ownerId: opts.userId,
           projectId,
           title: titleFromMessage(content),
-          modelId: choice.model.id,
+          modelId: choice.modelId,
           effort: choice.effort,
           webSearch,
         },
@@ -87,7 +89,7 @@ export async function executeAthenaTurn(opts: {
   const history = await prisma.labAthenaMessage.findMany({
     where: { chatId: chat.id },
     orderBy: { createdAt: 'asc' },
-    select: { role: true, content: true },
+    select: { role: true, content: true, modelId: true, effort: true },
   });
   const project = chat.projectId
     ? await prisma.labAthenaProject.findFirst({
@@ -96,8 +98,14 @@ export async function executeAthenaTurn(opts: {
       })
     : null;
 
+  const auto = isAutoModel(chat.modelId);
+  const plan = auto
+    ? planAutoTurn({ content, webSearch, history, instructions: project?.instructions })
+    : { picks: [resolveModelChoice(chat.modelId, chat.effort)], reason: null };
+
   let text = '';
   const queries: string[] = [];
+  let used: AutoPick = plan.picks[0];
 
   const saveAssistant = async () => {
     if (!text.trim() && queries.length === 0) return null;
@@ -107,35 +115,51 @@ export async function executeAthenaTurn(opts: {
         role: 'assistant',
         content: text,
         searchQueries: queries.length ? queries : undefined,
+        modelId: used.model.id,
+        effort: used.effort,
       },
     });
   };
 
+  const system = buildAthenaSystemPrompt({
+    webSearch,
+    projectName: project?.name,
+    instructions: project?.instructions,
+  });
+  const turns = coalesceTurns(history);
+
   try {
-    await streamAthenaCompletion({
-      model: choice.model,
-      effort: choice.effort,
-      webSearch,
-      system: buildAthenaSystemPrompt({
-        webSearch,
-        projectName: project?.name,
-        instructions: project?.instructions,
-      }),
-      messages: coalesceTurns(history),
-      signal: opts.signal,
-      onPiece: (piece) => {
-        if (piece.type === 'text') {
-          text += piece.text;
-          opts.send({ type: 'text', text: piece.text });
-        } else {
-          queries.push(piece.query);
-          opts.send({ type: 'search', query: piece.query });
-        }
-      },
-    });
+    for (let i = 0; i < plan.picks.length; i++) {
+      used = plan.picks[i];
+      opts.send({ type: 'route', auto, modelId: used.model.id, effort: used.effort, reason: plan.reason });
+      try {
+        await streamAthenaCompletion({
+          model: used.model,
+          effort: used.effort,
+          webSearch,
+          system,
+          messages: turns,
+          signal: opts.signal,
+          onPiece: (piece) => {
+            if (piece.type === 'text') {
+              text += piece.text;
+              opts.send({ type: 'text', text: piece.text });
+            } else {
+              queries.push(piece.query);
+              opts.send({ type: 'search', query: piece.query });
+            }
+          },
+        });
+        break;
+      } catch (error) {
+        const untouched = !text && queries.length === 0;
+        const canRetry = auto && untouched && !opts.signal.aborted && i < plan.picks.length - 1;
+        if (!canRetry || !(error instanceof AthenaTurnError || error instanceof LlmProviderError)) throw error;
+        console.warn('[athena] auto fallback', used.model.id, error.message);
+      }
+    }
   } catch (error) {
     await saveAssistant();
-    if (opts.signal.aborted) return;
     if (opts.signal.aborted) return;
     if (error instanceof AthenaTurnError) throw error;
     if (error instanceof LlmProviderError) {
@@ -157,7 +181,30 @@ export async function executeAthenaTurn(opts: {
     messageId: saved?.id,
     title: chat.title,
     chatId: chat.id,
+    modelId: used.model.id,
+    effort: used.effort,
   });
+}
+
+function planAutoTurn(opts: {
+  content: string;
+  webSearch: boolean;
+  history: Array<{ role: string; content: string; modelId: string | null; effort: string | null }>;
+  instructions?: string | null;
+}): { picks: AutoPick[]; reason: AutoReason } {
+  const lastAnswer = [...opts.history].reverse().find((message) => message.role === 'assistant' && message.modelId);
+  const lastModel = findAssistantModel(lastAnswer?.modelId);
+  const previous = lastModel ? { model: lastModel, effort: clampEffort(lastModel, lastAnswer?.effort) } : null;
+  const contextChars =
+    opts.history.reduce((sum, message) => sum + message.content.length, 0) - opts.content.length + (opts.instructions?.length ?? 0);
+  const route = routeAthenaTurn({
+    content: opts.content,
+    webSearch: opts.webSearch,
+    providers: { anthropic: hasLlmApiKey(), gemini: hasGeminiApiKey() },
+    previous,
+    contextChars,
+  });
+  return { picks: [{ model: route.model, effort: route.effort }, ...route.fallbacks], reason: route.reason };
 }
 
 export function athenaEventStream(req: Request, run: (send: AthenaSend) => Promise<void>): Response {

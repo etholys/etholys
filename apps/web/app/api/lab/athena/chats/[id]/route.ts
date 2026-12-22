@@ -2,7 +2,7 @@ export const dynamic = 'force-dynamic';
 
 import { NextResponse } from 'next/server';
 import { requireLabAccessForSession } from '@/lib/lab/access';
-import { resolveModelChoice } from '@/lib/lab-athena/models';
+import { resolveChatModel } from '@/lib/lab-athena/models';
 import { prisma } from '@/lib/prisma';
 
 type Ctx = { params: { id: string } };
@@ -20,7 +20,7 @@ export async function GET(_req: Request, { params }: Ctx) {
   const messages = await prisma.labAthenaMessage.findMany({
     where: { chatId: chat.id },
     orderBy: { createdAt: 'asc' },
-    select: { id: true, role: true, content: true, searchQueries: true, createdAt: true },
+    select: { id: true, role: true, content: true, searchQueries: true, modelId: true, effort: true, createdAt: true },
   });
   return NextResponse.json({ chat, messages });
 }
@@ -57,8 +57,8 @@ export async function PATCH(req: Request, { params }: Ctx) {
     if (title) data.title = title;
   }
   if (body.modelId || body.effort) {
-    const choice = resolveModelChoice(body.modelId || chat.modelId, body.effort || chat.effort);
-    data.modelId = choice.model.id;
+    const choice = resolveChatModel(body.modelId || chat.modelId, body.effort || chat.effort);
+    data.modelId = choice.modelId;
     data.effort = choice.effort;
   }
   if (typeof body.webSearch === 'boolean') data.webSearch = body.webSearch;

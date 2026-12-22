@@ -191,6 +191,23 @@ export const ASSISTANT_MODELS: AssistantModel[] = [
 
 export const DEFAULT_MODEL_ID = 'claude-sonnet-5-5';
 
+/** Não é um modelo: a Athena escolhe modelo e esforço por mensagem (lib/lab-athena/auto-route.ts). */
+export const AUTO_MODEL_ID = 'auto';
+
+export function isAutoModel(modelId: string | null | undefined): boolean {
+  return modelId === AUTO_MODEL_ID;
+}
+
+/** O que a conversa guarda: `auto` passa tal como está; o resto passa pelo catálogo. */
+export function resolveChatModel(
+  modelId?: string | null,
+  effort?: string | null,
+): { modelId: string; effort: string } {
+  if (isAutoModel(modelId)) return { modelId: AUTO_MODEL_ID, effort: 'medium' };
+  const choice = resolveModelChoice(modelId, effort);
+  return { modelId: choice.model.id, effort: choice.effort };
+}
+
 export const EFFORT_LABELS: Record<EffortId, { pt: string; es: string; en: string }> = {
   low: { pt: 'Baixo', es: 'Bajo', en: 'Low' },
   medium: { pt: 'Médio', es: 'Medio', en: 'Medium' },
