@@ -2,7 +2,6 @@ export const dynamic = 'force-dynamic';
 
 import { NextResponse } from 'next/server';
 import { requireLabAccessForSession } from '@/lib/lab/access';
-import { isAutoModel } from '@/lib/lab-athena/models';
 import { buildUsageReport, USAGE_BASELINE_MODEL, type UsageRow } from '@/lib/lab-athena/usage-report';
 import { prisma } from '@/lib/prisma';
 
@@ -35,13 +34,16 @@ export async function GET(req: Request) {
       cacheWriteTokens: true,
       webSearches: true,
       costUsd: true,
-      chat: { select: { ownerId: true, modelId: true } },
+      autoReason: true,
+      rating: true,
+      replaced: true,
+      chat: { select: { ownerId: true } },
     },
   });
 
   const rows: UsageRow[] = messages.map((message: (typeof messages)[number]) => {
     const { chat, ...row } = message;
-    return { ...row, ownerId: chat.ownerId, auto: isAutoModel(chat.modelId) };
+    return { ...row, ownerId: chat.ownerId };
   });
   const report = buildUsageReport(rows, days);
 

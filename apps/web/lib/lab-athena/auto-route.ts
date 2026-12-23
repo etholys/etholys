@@ -15,7 +15,11 @@ export type AutoReason =
   | 'reasoning'
   | 'longInput'
   | 'heavy'
-  | 'followUp';
+  | 'followUp'
+  /** A pessoa pediu para refazer com um modelo mais forte depois de um 👎. */
+  | 'retry';
+
+type Profile = Exclude<AutoReason, 'followUp' | 'retry'>;
 
 export type AutoPick = { model: AssistantModel; effort: EffortId };
 
@@ -35,11 +39,12 @@ export const AUTO_REASON_LABELS: Record<AutoReason, { pt: string; es: string; en
   longInput: { pt: 'Texto longo', es: 'Texto largo', en: 'Long input' },
   heavy: { pt: 'Raciocínio pesado', es: 'Razonamiento pesado', en: 'Heavy reasoning' },
   followUp: { pt: 'Continuação', es: 'Continuación', en: 'Follow-up' },
+  retry: { pt: 'Modelo mais forte', es: 'Modelo más fuerte', en: 'Stronger model' },
 };
 
 type Candidate = [modelId: string, effort: EffortId];
 
-const PROFILES: Record<Exclude<AutoReason, 'followUp'>, Candidate[]> = {
+const PROFILES: Record<Profile, Candidate[]> = {
   quick: [
     ['claude-haiku-5-5', 'low'],
     ['gemini-3.8-flash', 'low'],
@@ -106,7 +111,7 @@ export function classifyAthenaTask(opts: {
   webSearch: boolean;
   previous?: AutoPick | null;
   contextChars?: number;
-}): Exclude<AutoReason, 'followUp'> | 'followUp' {
+}): Profile | 'followUp' {
   const raw = opts.content.trim();
   const text = normalize(raw);
   const len = raw.length;
@@ -175,4 +180,31 @@ export function routeAthenaTurn(opts: {
   const unique = picks.filter((item) => (seen.has(item.model.id) ? false : (seen.add(item.model.id), true)));
   const [first, ...fallbacks] = unique;
   return { ...first, reason, fallbacks };
+}
+
+/** Degrau seguinte para cada modelo: rápido → equilíbrio → análise → pesado. */
+const NEXT_TIER: Record<string, Profile> = {
+  'claude-haiku-5-5': 'standard',
+  'claude-haiku-4-5': 'standard',
+  'gemini-3.8-flash': 'standard',
+  'gemini-4-carbon': 'standard',
+  'gemini-2.5-flash': 'standard',
+  'claude-sonnet-5-5': 'reasoning',
+  'claude-sonnet-4-6': 'reasoning',
+  'gemini-4-hydrogen': 'reasoning',
+  'claude-opus-5-5': 'heavy',
+  'claude-opus-4-6': 'heavy',
+  'claude-fable-5-1': 'heavy',
+  'gemini-4-neon': 'heavy',
+};
+
+/** Vazio quando a resposta já veio do degrau mais alto (Fable 5.2). */
+export function escalateAthenaPick(
+  modelId: string | null | undefined,
+  providers: { anthropic: boolean; gemini: boolean },
+): AutoPick[] {
+  const tier = modelId ? NEXT_TIER[modelId] : 'standard';
+  if (!tier) return [];
+  const available = (model: AssistantModel) => (model.provider === 'anthropic' ? providers.anthropic : providers.gemini);
+  return pick(PROFILES[tier], available).filter((item) => item.model.id !== modelId);
 }

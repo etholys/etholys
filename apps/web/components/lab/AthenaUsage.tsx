@@ -1,10 +1,11 @@
 'use client';
 
+import { AUTO_REASON_LABELS, type AutoReason } from '@/lib/lab-athena/auto-route';
 import { findAssistantModel } from '@/lib/lab-athena/models';
 import { useEffect, useState, type ReactNode } from 'react';
 
 type Locale = 'pt' | 'es' | 'en';
-type Bucket = { replies: number; costUsd: number; tokens: number };
+type Bucket = { replies: number; costUsd: number; tokens: number; up: number; down: number; redone: number };
 
 type Report = {
   scope: 'me' | 'all';
@@ -19,6 +20,7 @@ type Report = {
     webSearches: number;
   };
   byModel: Array<Bucket & { modelId: string }>;
+  byReason: Array<Bucket & { reason: string }>;
   byDay: Array<Bucket & { day: string }>;
   byOwner: Array<Bucket & { ownerId: string; name: string }>;
 };
@@ -38,6 +40,9 @@ const COPY: Record<Locale, Record<string, string>> = {
     savedHint: 'O mesmo uso com {model} fixo custaria {cost}.',
     auto: '{n}% das respostas em Auto',
     byModel: 'Por modelo',
+    byReason: 'Por perfil do Auto',
+    byReasonHint: 'Muitos 👎 ou respostas refeitas num perfil indicam que o Auto está a escolher um modelo fraco demais para esse tipo de pedido.',
+    ratings: '👍 {up} · 👎 {down} · {redone} refeitas com modelo mais forte',
     byDay: 'Por dia',
     byOwner: 'Por pessoa',
     empty: 'Ainda não há respostas com custo registado neste período.',
@@ -57,6 +62,9 @@ const COPY: Record<Locale, Record<string, string>> = {
     savedHint: 'El mismo uso con {model} fijo costaría {cost}.',
     auto: '{n}% de las respuestas en Auto',
     byModel: 'Por modelo',
+    byReason: 'Por perfil de Auto',
+    byReasonHint: 'Muchos 👎 o respuestas rehechas en un perfil indican que Auto elige un modelo demasiado débil para ese tipo de pedido.',
+    ratings: '👍 {up} · 👎 {down} · {redone} rehechas con un modelo más fuerte',
     byDay: 'Por día',
     byOwner: 'Por persona',
     empty: 'Todavía no hay respuestas con costo registrado en este período.',
@@ -76,6 +84,9 @@ const COPY: Record<Locale, Record<string, string>> = {
     savedHint: 'The same usage pinned to {model} would cost {cost}.',
     auto: '{n}% of replies in Auto',
     byModel: 'By model',
+    byReason: 'By Auto profile',
+    byReasonHint: 'Many 👎 or redone replies in a profile mean Auto is picking a model too weak for that kind of request.',
+    ratings: '👍 {up} · 👎 {down} · {redone} redone with a stronger model',
     byDay: 'By day',
     byOwner: 'By person',
     empty: 'No replies with recorded cost in this period yet.',
@@ -168,6 +179,12 @@ export function AthenaUsage({ locale }: { locale: Locale }) {
                   {t.savedHint.replace('{model}', baseline).replace('{cost}', usd(totals.baselineCostUsd))}{' '}
                   {t.auto.replace('{n}', String(Math.round((totals.autoReplies / totals.replies) * 100)))}
                 </p>
+                <p className="mt-1 text-xs text-[#b7b2a8]">
+                  {t.ratings
+                    .replace('{up}', String(totals.up))
+                    .replace('{down}', String(totals.down))
+                    .replace('{redone}', String(totals.redone))}
+                </p>
               </div>
 
               <Section title={t.byDay}>
@@ -195,6 +212,22 @@ export function AthenaUsage({ locale }: { locale: Locale }) {
                   count={count}
                 />
               </Section>
+
+              {report.byReason.length > 0 && (
+                <Section title={t.byReason}>
+                  <p className="mb-2 text-xs text-[#8d887e]">{t.byReasonHint}</p>
+                  <Rows
+                    rows={report.byReason.map((row) => ({
+                      key: row.reason,
+                      label: AUTO_REASON_LABELS[row.reason as AutoReason]?.[locale] ?? row.reason,
+                      ...row,
+                    }))}
+                    total={totals.costUsd}
+                    t={t}
+                    count={count}
+                  />
+                </Section>
+              )}
 
               {report.scope === 'all' && report.byOwner.length > 0 && (
                 <Section title={t.byOwner}>
@@ -276,6 +309,9 @@ function Rows({
             <div className="absolute inset-y-0 left-0 bg-white/[0.04]" style={{ width: `${share}%` }} />
             <div className="relative flex items-center gap-3">
               <span className="min-w-0 flex-1 truncate">{row.label}</span>
+              <span className="w-24 text-right text-xs text-[#8d887e]" title="👍 / 👎 / refeitas">
+                {row.up || row.down || row.redone ? `👍${row.up} 👎${row.down}${row.redone ? ` ↻${row.redone}` : ''}` : ''}
+              </span>
               <span className="w-20 text-right text-xs text-[#b7b2a8]">
                 {row.replies} {t.replies.toLowerCase()}
               </span>

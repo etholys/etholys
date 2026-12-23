@@ -4451,6 +4451,12 @@ model LabAthenaMessage {
   webSearches      Int?
   /// Estimativa por lib/llm-usage.ts LLM_PRICE_TABLE
   costUsd          Float?
+  /// Perfil do Auto que escolheu o modelo (auto-route.ts AutoReason); null = modelo fixado.
+  autoReason       String?
+  /// 1 = 👍, -1 = 👎
+  rating           Int?
+  /// Refeita com um modelo mais forte: sai do histórico e do ecrã, mas conta no custo.
+  replaced         Boolean       @default(false)
   createdAt        DateTime      @default(now())
   chat             LabAthenaChat @relation(fields: [chatId], references: [id], onDelete: Cascade)
 

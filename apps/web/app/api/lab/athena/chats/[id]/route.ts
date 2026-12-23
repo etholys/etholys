@@ -18,9 +18,11 @@ export async function GET(_req: Request, { params }: Ctx) {
   if (!chat) return NextResponse.json({ error: 'Conversa não encontrada.' }, { status: 404 });
 
   const messages = await prisma.labAthenaMessage.findMany({
-    where: { chatId: chat.id },
+    where: { chatId: chat.id, replaced: false },
     orderBy: { createdAt: 'asc' },
     select: {
+      rating: true,
+      autoReason: true,
       id: true,
       role: true,
       content: true,

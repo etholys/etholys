@@ -10,7 +10,7 @@ export async function POST(req: Request, { params }: Ctx) {
   const user = await requireLabAccessForSession();
   if (!user) return NextResponse.json({ error: 'Sem acesso ao Lab.' }, { status: 403 });
 
-  let body: { content?: string; modelId?: string; effort?: string; webSearch?: boolean };
+  let body: { content?: string; modelId?: string; effort?: string; webSearch?: boolean; retryOf?: string };
   try {
     body = await req.json();
   } catch {
@@ -25,6 +25,7 @@ export async function POST(req: Request, { params }: Ctx) {
       modelId: body.modelId,
       effort: body.effort,
       webSearch: body.webSearch,
+      retryOf: typeof body.retryOf === 'string' ? body.retryOf : null,
       signal: req.signal,
       send,
     }),

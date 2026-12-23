@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { routeAthenaTurn } from '../../lib/lab-athena/auto-route';
+import { escalateAthenaPick, routeAthenaTurn } from '../../lib/lab-athena/auto-route';
 import { clampEffort, findAssistantModel, resolveChatModel, resolveModelChoice } from '../../lib/lab-athena/models';
 import { anthropicCachedPayload, coalesceTurns, titleFromMessage, TURN_LIMITS } from '../../lib/lab-athena/prompt';
 import {
@@ -160,13 +160,15 @@ test('usage report sums by model, day and person, and compares with Sonnet', () 
     webSearches: 0,
     costUsd: 0.0035,
     ownerId: 'u1',
-    auto: true,
+    autoReason: 'quick',
+    rating: null,
+    replaced: false,
     ...over,
   });
   const report = buildUsageReport(
     [
       row({}),
-      row({ modelId: 'claude-opus-5-5', costUsd: 0.2, ownerId: 'u2', auto: false, cacheReadTokens: 3000 }),
+      row({ modelId: 'claude-opus-5-5', costUsd: 0.2, ownerId: 'u2', autoReason: null, cacheReadTokens: 3000, rating: -1 }),
       row({ createdAt: new Date('2026-12-21T10:00:00Z') }),
       row({ createdAt: new Date('2026-11-01T10:00:00Z') }),
       row({ costUsd: null }),
@@ -186,6 +188,52 @@ test('usage report sums by model, day and person, and compares with Sonnet', () 
   assert.equal(report.totals.cacheShare, 3000 / 7000);
   // Haiku sai mais barato que Sonnet; Opus mais caro. Poupança = baseline − real.
   assert.equal(report.totals.savedUsd, Math.round((report.totals.baselineCostUsd - report.totals.costUsd) * 1e6) / 1e6);
+});
+
+test('usage report counts ratings, redone replies and Auto profiles', () => {
+  const now = new Date('2026-12-23T15:00:00Z');
+  const base: UsageRow = {
+    createdAt: now,
+    modelId: 'claude-haiku-5-5',
+    inputTokens: 100,
+    outputTokens: 100,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    webSearches: 0,
+    costUsd: 0.001,
+    ownerId: 'u1',
+    autoReason: 'quick',
+    rating: null,
+    replaced: false,
+  };
+  const report = buildUsageReport(
+    [
+      { ...base, rating: -1, replaced: true },
+      { ...base, modelId: 'claude-sonnet-5-5', autoReason: 'retry', rating: 1 },
+      { ...base, rating: 1 },
+      { ...base, autoReason: null },
+    ],
+    7,
+    now,
+  );
+  assert.equal(report.totals.up, 2);
+  assert.equal(report.totals.down, 1);
+  assert.equal(report.totals.redone, 1);
+  assert.equal(report.totals.autoReplies, 2);
+  const quick = report.byReason.find((row) => row.reason === 'quick')!;
+  assert.deepEqual([quick.replies, quick.up, quick.down, quick.redone], [2, 1, 1, 1]);
+  assert.equal(report.byReason.find((row) => row.reason === 'retry')!.up, 1);
+});
+
+test('a stronger model is one tier up, and nothing above Fable', () => {
+  const ids = (modelId: string | null, providers = both) => escalateAthenaPick(modelId, providers).map((p) => p.model.id);
+  assert.equal(ids('claude-haiku-5-5')[0], 'claude-sonnet-5-5');
+  assert.equal(ids('gemini-3.8-flash')[0], 'claude-sonnet-5-5');
+  assert.equal(ids('claude-sonnet-5-5')[0], 'claude-opus-5-5');
+  assert.equal(ids('claude-opus-5-5')[0], 'claude-fable-5-2');
+  assert.ok(!ids('claude-opus-5-5').includes('claude-opus-5-5'));
+  assert.deepEqual(ids('claude-fable-5-2'), []);
+  assert.equal(ids('claude-haiku-5-5', { anthropic: false, gemini: true })[0], 'gemini-4-hydrogen');
 });
 
 test('titles stay on one short line', () => {

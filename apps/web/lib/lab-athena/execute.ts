@@ -3,7 +3,7 @@ import 'server-only';
 import { hasGeminiApiKey } from '@/lib/gemini-client';
 import { hasLlmApiKey, LlmProviderError } from '@/lib/llm-client';
 import { prisma } from '@/lib/prisma';
-import { routeAthenaTurn, type AutoPick, type AutoReason } from '@/lib/lab-athena/auto-route';
+import { escalateAthenaPick, routeAthenaTurn, type AutoPick, type AutoReason } from '@/lib/lab-athena/auto-route';
 import { clampEffort, findAssistantModel, isAutoModel, resolveChatModel, resolveModelChoice } from '@/lib/lab-athena/models';
 import { buildAthenaSystemPrompt, coalesceTurns, titleFromMessage, TURN_LIMITS } from '@/lib/lab-athena/prompt';
 import { AthenaTurnError, streamAthenaCompletion } from '@/lib/lab-athena/run-turn';
@@ -18,11 +18,14 @@ export async function executeAthenaTurn(opts: {
   effort?: string | null;
   webSearch?: boolean | null;
   projectId?: string | null;
+  /** Refaz esta resposta (a última da conversa) com o modelo do degrau acima. */
+  retryOf?: string | null;
   signal: AbortSignal;
   send: AthenaSend;
 }): Promise<void> {
+  const retryOf = opts.retryOf?.trim() || null;
   const content = opts.content.trim();
-  if (!content) throw new AthenaTurnError('Escreve uma mensagem.');
+  if (!retryOf && !content) throw new AthenaTurnError('Escreve uma mensagem.');
   if (content.length > 100_000) throw new AthenaTurnError('A mensagem é demasiado longa.');
 
   const existing = opts.chatId
@@ -30,7 +33,23 @@ export async function executeAthenaTurn(opts: {
         where: { id: opts.chatId, ownerId: opts.userId },
       })
     : null;
-  if (opts.chatId && !existing) throw new AthenaTurnError('Conversa não encontrada.');
+  if ((opts.chatId || retryOf) && !existing) throw new AthenaTurnError('Conversa não encontrada.');
+  const providers = { anthropic: hasLlmApiKey(), gemini: hasGeminiApiKey() };
+
+  let escalation: AutoPick[] | null = null;
+  if (retryOf && existing) {
+    const target = await prisma.labAthenaMessage.findFirst({
+      where: { id: retryOf, chatId: existing.id, role: 'assistant', replaced: false },
+      select: { id: true, modelId: true, createdAt: true },
+    });
+    if (!target) throw new AthenaTurnError('Resposta não encontrada.');
+    const later = await prisma.labAthenaMessage.count({
+      where: { chatId: existing.id, replaced: false, createdAt: { gt: target.createdAt } },
+    });
+    if (later) throw new AthenaTurnError('Só dá para refazer a última resposta.');
+    escalation = escalateAthenaPick(target.modelId, providers);
+    if (!escalation.length) throw new AthenaTurnError('Esta resposta já veio do modelo mais forte.');
+  }
 
   const choice = resolveChatModel(opts.modelId || existing?.modelId, opts.effort || existing?.effort);
   const webSearch = opts.webSearch ?? existing?.webSearch ?? true;
@@ -52,7 +71,7 @@ export async function executeAthenaTurn(opts: {
           modelId: choice.modelId,
           effort: choice.effort,
           webSearch,
-          ...(existing.title === 'Nova conversa'
+          ...(existing.title === 'Nova conversa' && content
             ? { title: titleFromMessage(content) }
             : {}),
         },
@@ -68,9 +87,11 @@ export async function executeAthenaTurn(opts: {
         },
       });
 
-  const userMessage = await prisma.labAthenaMessage.create({
-    data: { chatId: chat.id, role: 'user', content },
-  });
+  const userMessage = retryOf
+    ? null
+    : await prisma.labAthenaMessage.create({
+        data: { chatId: chat.id, role: 'user', content },
+      });
 
   opts.send({
     type: 'meta',
@@ -83,11 +104,11 @@ export async function executeAthenaTurn(opts: {
       projectId: chat.projectId,
       updatedAt: chat.updatedAt.toISOString(),
     },
-    userMessageId: userMessage.id,
+    userMessageId: userMessage?.id,
   });
 
   const history = await prisma.labAthenaMessage.findMany({
-    where: { chatId: chat.id },
+    where: { chatId: chat.id, replaced: false, ...(retryOf ? { id: { not: retryOf } } : {}) },
     orderBy: { createdAt: 'asc' },
     select: { role: true, content: true, modelId: true, effort: true },
   });
@@ -99,9 +120,12 @@ export async function executeAthenaTurn(opts: {
     : null;
 
   const auto = isAutoModel(chat.modelId);
-  const plan = auto
-    ? planAutoTurn({ content, webSearch, history, instructions: project?.instructions })
-    : { picks: [resolveModelChoice(chat.modelId, chat.effort)], reason: null };
+  const plan: { picks: AutoPick[]; reason: AutoReason | null } = escalation
+    ? { picks: escalation, reason: 'retry' }
+    : auto
+      ? planAutoTurn({ content, webSearch, history, instructions: project?.instructions, providers })
+      : { picks: [resolveModelChoice(chat.modelId, chat.effort)], reason: null };
+  const mayFallBack = auto || !!escalation;
 
   let text = '';
   const queries: string[] = [];
@@ -118,6 +142,7 @@ export async function executeAthenaTurn(opts: {
         searchQueries: queries.length ? queries : undefined,
         modelId: used.model.id,
         effort: used.effort,
+        autoReason: plan.reason,
         ...(usage.seen
           ? {
               inputTokens: usage.input,
@@ -130,6 +155,12 @@ export async function executeAthenaTurn(opts: {
           : {}),
       },
     });
+  };
+
+  /** Só depois de haver resposta nova é que a antiga sai do ecrã e do histórico. */
+  const retire = async (saved: { id: string } | null) => {
+    if (!saved || !retryOf) return;
+    await prisma.labAthenaMessage.update({ where: { id: retryOf }, data: { replaced: true, rating: -1 } });
   };
 
   const system = buildAthenaSystemPrompt({
@@ -172,13 +203,13 @@ export async function executeAthenaTurn(opts: {
         break;
       } catch (error) {
         const untouched = !text && queries.length === 0;
-        const canRetry = auto && untouched && !opts.signal.aborted && i < plan.picks.length - 1;
+        const canRetry = mayFallBack && untouched && !opts.signal.aborted && i < plan.picks.length - 1;
         if (!canRetry || !(error instanceof AthenaTurnError || error instanceof LlmProviderError)) throw error;
         console.warn('[athena] auto fallback', used.model.id, error.message);
       }
     }
   } catch (error) {
-    await saveAssistant();
+    await retire(await saveAssistant());
     if (opts.signal.aborted) return;
     if (error instanceof AthenaTurnError) throw error;
     if (error instanceof LlmProviderError) {
@@ -194,10 +225,13 @@ export async function executeAthenaTurn(opts: {
   if (!text.trim()) throw new AthenaTurnError('O modelo não devolveu texto.');
 
   const saved = await saveAssistant();
+  await retire(saved);
   await prisma.labAthenaChat.update({ where: { id: chat.id }, data: { updatedAt: new Date() } });
   opts.send({
     type: 'done',
     messageId: saved?.id,
+    replacedMessageId: saved && retryOf ? retryOf : undefined,
+    reason: plan.reason,
     title: chat.title,
     chatId: chat.id,
     modelId: used.model.id,
@@ -221,6 +255,7 @@ function planAutoTurn(opts: {
   webSearch: boolean;
   history: Array<{ role: string; content: string; modelId: string | null; effort: string | null }>;
   instructions?: string | null;
+  providers: { anthropic: boolean; gemini: boolean };
 }): { picks: AutoPick[]; reason: AutoReason } {
   const lastAnswer = [...opts.history].reverse().find((message) => message.role === 'assistant' && message.modelId);
   const lastModel = findAssistantModel(lastAnswer?.modelId);
@@ -230,7 +265,7 @@ function planAutoTurn(opts: {
   const route = routeAthenaTurn({
     content: opts.content,
     webSearch: opts.webSearch,
-    providers: { anthropic: hasLlmApiKey(), gemini: hasGeminiApiKey() },
+    providers: opts.providers,
     previous,
     contextChars,
   });

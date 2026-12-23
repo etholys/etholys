@@ -2,7 +2,7 @@
 
 import { useApp } from '@/app/providers';
 import { AthenaMarkdown } from '@/components/lab/AthenaMarkdown';
-import { AUTO_REASON_LABELS, type AutoReason } from '@/lib/lab-athena/auto-route';
+import { AUTO_REASON_LABELS, escalateAthenaPick, type AutoReason } from '@/lib/lab-athena/auto-route';
 import {
   ASSISTANT_MODELS,
   AUTO_MODEL_ID,
@@ -16,7 +16,7 @@ import {
 import { useSession } from 'next-auth/react';
 import Link from 'next/link';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { ArrowUp, BarChart3, FolderClosed, Globe, Plus, Search, Square, Trash2 } from 'lucide-react';
+import { ArrowUp, BarChart3, FolderClosed, Globe, Plus, Search, Square, ThumbsDown, ThumbsUp, Trash2 } from 'lucide-react';
 import { AthenaUsage } from '@/components/lab/AthenaUsage';
 
 type Locale = 'pt' | 'es' | 'en';
@@ -47,6 +47,7 @@ type Msg = {
   effort?: string | null;
   reason?: AutoReason | null;
   usage?: Usage | null;
+  rating?: number | null;
 };
 
 type Usage = {
@@ -64,6 +65,8 @@ type StoredMessage = Partial<Usage> & {
   searchQueries: unknown;
   modelId?: string | null;
   effort?: string | null;
+  autoReason?: string | null;
+  rating?: number | null;
 };
 
 const COPY: Record<Locale, Record<string, string>> = {
@@ -79,6 +82,9 @@ const COPY: Record<Locale, Record<string, string>> = {
     auto: 'Auto',
     autoBlurb: 'Escolhe Claude ou Gemini e o esforço conforme a tarefa',
     autoSub: 'Por tarefa',
+    good: 'Útil',
+    bad: 'Não ajudou',
+    stronger: 'Tentar com modelo mais forte',
     web: 'Pesquisa web',
     searched: 'Pesquisou na web',
     searching: 'A pesquisar na web…',
@@ -111,6 +117,9 @@ const COPY: Record<Locale, Record<string, string>> = {
     auto: 'Auto',
     autoBlurb: 'Elige Claude o Gemini y el esfuerzo según la tarea',
     autoSub: 'Por tarea',
+    good: 'Útil',
+    bad: 'No ayudó',
+    stronger: 'Probar con un modelo más fuerte',
     web: 'Búsqueda web',
     searched: 'Buscó en la web',
     searching: 'Buscando en la web…',
@@ -143,6 +152,9 @@ const COPY: Record<Locale, Record<string, string>> = {
     auto: 'Auto',
     autoBlurb: 'Picks Claude or Gemini and the effort to fit the task',
     autoSub: 'Per task',
+    good: 'Helpful',
+    bad: 'Not helpful',
+    stronger: 'Try a stronger model',
     web: 'Web search',
     searched: 'Searched the web',
     searching: 'Searching the web…',
@@ -278,6 +290,7 @@ export default function AthenaApp() {
     });
   }, [chats, projectId, search]);
 
+  const lastAnswerId = [...messages].reverse().find((message) => message.role === 'assistant')?.id;
   const activeProject = projects.find((project) => project.id === projectId) || null;
   const activeChat = chats.find((chat) => chat.id === activeId) || null;
 
@@ -314,6 +327,8 @@ export default function AthenaApp() {
         searchQueries: asQueries(message.searchQueries),
         modelId: message.modelId,
         effort: message.effort,
+        reason: message.autoReason && message.autoReason in AUTO_REASON_LABELS ? (message.autoReason as AutoReason) : null,
+        rating: message.rating ?? null,
         usage:
           typeof message.costUsd === 'number'
             ? {
@@ -356,12 +371,39 @@ export default function AthenaApp() {
     const userMsg: Msg = { id: `local-user-${Date.now()}`, role: 'user', content, searchQueries: [] };
     const pending = `local-assistant-${Date.now()}`;
     setMessages((prev) => [...prev, userMsg, { id: pending, role: 'assistant', content: '', searchQueries: [] }]);
+    await streamTurn(
+      activeId ? `/api/lab/athena/chats/${activeId}/messages` : '/api/lab/athena/chats',
+      { content, modelId: selectedId, effort, webSearch, projectId },
+      pending,
+      userMsg.id,
+    );
+  }
+
+  /** Depois de um 👎: refaz a última resposta com o modelo do degrau acima. */
+  async function retry(messageId: string) {
+    if (!activeId || streaming) return;
+    setError('');
+    const pending = `local-assistant-${Date.now()}`;
+    setMessages((prev) => [...prev, { id: pending, role: 'assistant', content: '', searchQueries: [] }]);
+    await streamTurn(`/api/lab/athena/chats/${activeId}/messages`, { retryOf: messageId }, pending, null);
+  }
+
+  async function rate(messageId: string, current: number | null | undefined, value: 1 | -1) {
+    const next = current === value ? 0 : value;
+    setMessages((prev) => prev.map((message) => (message.id === messageId ? { ...message, rating: next || null } : message)));
+    await fetch(`/api/lab/athena/messages/${messageId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rating: next }),
+    }).catch(() => undefined);
+  }
+
+  async function streamTurn(url: string, payload: Record<string, unknown>, pending: string, userMsgId: string | null) {
     setStreaming(true);
     const controller = new AbortController();
     abortRef.current = controller;
     try {
-      const payload = { content, modelId: selectedId, effort, webSearch, projectId };
-      const response = await fetch(activeId ? `/api/lab/athena/chats/${activeId}/messages` : '/api/lab/athena/chats', {
+      const response = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -376,8 +418,8 @@ export default function AthenaApp() {
           const chat = event.chat as ChatSummary;
           setActiveId(chat.id);
           setChats((prev) => [chat, ...prev.filter((item) => item.id !== chat.id)]);
-          if (typeof event.userMessageId === 'string') {
-            setMessages((prev) => prev.map((message) => (message.id === userMsg.id ? { ...message, id: event.userMessageId as string } : message)));
+          if (userMsgId && typeof event.userMessageId === 'string') {
+            setMessages((prev) => prev.map((message) => (message.id === userMsgId ? { ...message, id: event.userMessageId as string } : message)));
           }
         }
         if (event.type === 'route' && typeof event.modelId === 'string') {
@@ -405,7 +447,12 @@ export default function AthenaApp() {
         if (event.type === 'done' && typeof event.messageId === 'string') {
           const messageId = event.messageId;
           const usage = event.usage && typeof event.usage === 'object' ? (event.usage as Usage) : null;
-          setMessages((prev) => prev.map((message) => (message.id === pending ? { ...message, id: messageId, usage } : message)));
+          const replaced = typeof event.replacedMessageId === 'string' ? event.replacedMessageId : null;
+          setMessages((prev) =>
+            prev
+              .filter((message) => message.id !== replaced)
+              .map((message) => (message.id === pending ? { ...message, id: messageId, usage } : message)),
+          );
         }
         if (event.type === 'error' && typeof event.message === 'string') {
           setError(event.message);
@@ -689,6 +736,35 @@ export default function AthenaApp() {
                         <p className="text-sm text-[#b7b2a8]">{message.searchQueries.length ? t.searching : '…'}</p>
                       ) : null}
                       <AnswerCaption message={message} locale={locale} />
+                      {!message.id.startsWith('local-') && message.content && (
+                        <div className="mt-1 flex items-center gap-1 text-[#8d887e]">
+                          <button
+                            title={t.good}
+                            onClick={() => void rate(message.id, message.rating, 1)}
+                            className={`rounded p-1 hover:bg-white/5 ${message.rating === 1 ? 'text-[#9fd3a8]' : 'hover:text-white'}`}
+                          >
+                            <ThumbsUp className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            title={t.bad}
+                            onClick={() => void rate(message.id, message.rating, -1)}
+                            className={`rounded p-1 hover:bg-white/5 ${message.rating === -1 ? 'text-[#e7b5a2]' : 'hover:text-white'}`}
+                          >
+                            <ThumbsDown className="h-3.5 w-3.5" />
+                          </button>
+                          {message.rating === -1 &&
+                            message.id === lastAnswerId &&
+                            !streaming &&
+                            escalateAthenaPick(message.modelId, providers).length > 0 && (
+                              <button
+                                onClick={() => void retry(message.id)}
+                                className="ml-1 rounded-full border border-white/10 px-2.5 py-0.5 text-[12px] text-[#e7b5a2] hover:bg-white/5"
+                              >
+                                {t.stronger}
+                              </button>
+                            )}
+                        </div>
+                      )}
                     </div>
                   )}
                 </article>

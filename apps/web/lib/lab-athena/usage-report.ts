@@ -18,10 +18,15 @@ export type UsageRow = {
   webSearches: number | null;
   costUsd: number | null;
   ownerId: string;
-  auto: boolean;
+  /** Perfil do Auto; 'retry' = refeita a pedido; null = modelo fixado. */
+  autoReason: string | null;
+  rating: number | null;
+  /** Foi refeita com um modelo mais forte (conta no custo, não no ecrã). */
+  replaced: boolean;
 };
 
-type Bucket = { replies: number; costUsd: number; tokens: number };
+/** up/down = 👍/👎; redone = respostas que a pessoa mandou refazer com modelo mais forte. */
+type Bucket = { replies: number; costUsd: number; tokens: number; up: number; down: number; redone: number };
 
 export type UsageReport = {
   days: number;
@@ -38,20 +43,25 @@ export type UsageReport = {
     savedUsd: number;
   };
   byModel: Array<Bucket & { modelId: string }>;
+  /** Só respostas do Auto (e refeitas), por perfil — mostra que perfis erram mais. */
+  byReason: Array<Bucket & { reason: string }>;
   byDay: Array<Bucket & { day: string }>;
   byOwner: Array<Bucket & { ownerId: string }>;
 };
 
 const round = (value: number) => Math.round(value * 1_000_000) / 1_000_000;
 
-function add(bucket: Bucket, cost: number, tokens: number) {
+function add(bucket: Bucket, cost: number, tokens: number, row: UsageRow) {
   bucket.replies += 1;
   bucket.costUsd = round(bucket.costUsd + cost);
   bucket.tokens += tokens;
+  if (row.rating === 1) bucket.up += 1;
+  if (row.rating === -1) bucket.down += 1;
+  if (row.replaced) bucket.redone += 1;
 }
 
 function empty(): Bucket {
-  return { replies: 0, costUsd: 0, tokens: 0 };
+  return { replies: 0, costUsd: 0, tokens: 0, up: 0, down: 0, redone: 0 };
 }
 
 export function buildUsageReport(rows: UsageRow[], days: number, now = new Date()): UsageReport {
@@ -69,6 +79,7 @@ export function buildUsageReport(rows: UsageRow[], days: number, now = new Date(
   };
   const models = new Map<string, Bucket>();
   const owners = new Map<string, Bucket>();
+  const reasons = new Map<string, Bucket>();
   const dayMap = new Map<string, Bucket>();
 
   for (let i = days - 1; i >= 0; i--) {
@@ -86,13 +97,13 @@ export function buildUsageReport(rows: UsageRow[], days: number, now = new Date(
     const tokens = input + output + cacheRead + cacheWrite;
     const cost = row.costUsd;
 
-    add(totals, cost, tokens);
+    add(totals, cost, tokens, row);
     totals.inputTokens += input;
     totals.outputTokens += output;
     totals.cacheReadTokens += cacheRead;
     totals.cacheWriteTokens += cacheWrite;
     totals.webSearches += web;
-    if (row.auto) totals.autoReplies += 1;
+    if (row.autoReason && row.autoReason !== 'retry') totals.autoReplies += 1;
     totals.baselineCostUsd = round(
       totals.baselineCostUsd +
         estimateLlmCostUsd({
@@ -107,14 +118,19 @@ export function buildUsageReport(rows: UsageRow[], days: number, now = new Date(
 
     const modelId = row.modelId || 'desconhecido';
     if (!models.has(modelId)) models.set(modelId, empty());
-    add(models.get(modelId)!, cost, tokens);
+    add(models.get(modelId)!, cost, tokens, row);
 
     if (!owners.has(row.ownerId)) owners.set(row.ownerId, empty());
-    add(owners.get(row.ownerId)!, cost, tokens);
+    add(owners.get(row.ownerId)!, cost, tokens, row);
+
+    if (row.autoReason) {
+      if (!reasons.has(row.autoReason)) reasons.set(row.autoReason, empty());
+      add(reasons.get(row.autoReason)!, cost, tokens, row);
+    }
 
     const day = row.createdAt.toISOString().slice(0, 10);
     const bucket = dayMap.get(day);
-    if (bucket) add(bucket, cost, tokens);
+    if (bucket) add(bucket, cost, tokens, row);
   }
 
   const inputAll = totals.inputTokens + totals.cacheReadTokens + totals.cacheWriteTokens;
@@ -126,6 +142,7 @@ export function buildUsageReport(rows: UsageRow[], days: number, now = new Date(
     days,
     totals,
     byModel: Array.from(models, ([modelId, bucket]) => ({ modelId, ...bucket })).sort(byCost),
+    byReason: Array.from(reasons, ([reason, bucket]) => ({ reason, ...bucket })).sort(byCost),
     byDay: Array.from(dayMap, ([day, bucket]) => ({ day, ...bucket })),
     byOwner: Array.from(owners, ([ownerId, bucket]) => ({ ownerId, ...bucket })).sort(byCost),
   };
