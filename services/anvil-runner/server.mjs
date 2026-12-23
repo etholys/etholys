@@ -17,8 +17,17 @@ import {
 } from './lib/paths.mjs';
 import { lockKey, schemaSha } from './lib/deps.mjs';
 import { selectRelevantTests } from './lib/tests-select.mjs';
+import {
+  closeTerminal,
+  openTerminal,
+  reapTerminals,
+  resizeTerminal,
+  subscribeTerminal,
+  terminalInfo,
+  writeTerminal,
+} from './lib/terminal.mjs';
 
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 const PORT = Number(process.env.PORT || 8790);
 const DATA = process.env.ANVIL_RUNNER_DATA || '/data';
 const REPOS = path.join(DATA, 'repos');
@@ -83,6 +92,31 @@ function sandboxEnv(extra = {}) {
 
 const GIT_SAFE_ARGS = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'safe.directory=*'];
 
+// ---- cancellable commands (Stop in the ANVIL UI) ----------------------------------
+const runningByWorkspace = new Map(); // workspaceId -> Set<kill()>
+
+function trackKill(workspaceId, kill) {
+  if (!workspaceId) return () => {};
+  let set = runningByWorkspace.get(workspaceId);
+  if (!set) runningByWorkspace.set(workspaceId, (set = new Set()));
+  set.add(kill);
+  return () => {
+    set.delete(kill);
+    if (!set.size) runningByWorkspace.delete(workspaceId);
+  };
+}
+
+function cancelWorkspaceCommands(workspaceId) {
+  const set = runningByWorkspace.get(workspaceId);
+  const n = set ? set.size : 0;
+  for (const kill of set ? [...set] : []) kill('cancelled');
+  return { cancelled: n };
+}
+
+/**
+ * opts.workspaceId registers the process for `cancel`; opts.signal (request aborted) kills it too.
+ * Resolves with cancelled=true when killed that way.
+ */
 function run(cmd, args, opts = {}) {
   const timeoutMs = opts.timeoutMs ?? 60_000;
   const maxOut = opts.maxOut ?? 400_000;
@@ -91,7 +125,12 @@ function run(cmd, args, opts = {}) {
     let out = '';
     let err = '';
     let timedOut = false;
+    let cancelled = false;
     let child;
+    if (opts.signal?.aborted) {
+      resolve({ code: -1, stdout: '', stderr: 'cancelled', timedOut: false, cancelled: true, durationMs: 0 });
+      return;
+    }
     try {
       child = spawn(cmd, args, {
         cwd: opts.cwd,
@@ -118,6 +157,12 @@ function run(cmd, args, opts = {}) {
       timedOut = true;
       kill();
     }, timeoutMs);
+    const cancel = () => {
+      cancelled = true;
+      kill();
+    };
+    const untrack = trackKill(opts.workspaceId, cancel);
+    opts.signal?.addEventListener('abort', cancel, { once: true });
     child.stdout.on('data', (d) => {
       out += d;
       if (out.length > maxOut * 2) out = out.slice(-maxOut);
@@ -131,7 +176,10 @@ function run(cmd, args, opts = {}) {
     });
     child.on('close', (code) => {
       clearTimeout(timer);
-      resolve({ code: code ?? -1, stdout: out, stderr: err, timedOut, durationMs: Date.now() - started });
+      untrack();
+      opts.signal?.removeEventListener('abort', cancel);
+      if (cancelled) err += `${err ? '\n' : ''}[cancelled by user]`;
+      resolve({ code: code ?? -1, stdout: out, stderr: err, timedOut, cancelled, durationMs: Date.now() - started });
     });
   });
 }
@@ -287,7 +335,8 @@ async function ensureWorkspace(body) {
     await fsp.writeFile(metaPath(id), JSON.stringify(meta, null, 2));
     await linkDeps(meta).catch(() => {});
     if (body.prepareDeps !== false) startDepsInstall(meta).catch(() => {});
-    return { created, ...(await workspaceStatus(meta)) };
+    // status stages the index: same lock as every other git write on this worktree.
+    return { created, ...(await withLock(`ws:${id}`, () => workspaceStatus(meta))) };
   });
 }
 
@@ -561,17 +610,19 @@ async function grepTool(meta, body) {
   return { pattern, matches: lines.join('\n'), totalLines: total, truncated: total > max };
 }
 
-async function execTool(meta, body) {
+async function execTool(meta, body, ctx = {}) {
   const command = String(body.command || '').trim();
   if (!command) throw Object.assign(new Error('command required'), { status: 400 });
   if (command.length > 8000) throw Object.assign(new Error('command too long'), { status: 400 });
   const { abs } = guardPath(meta, body.cwd || '.');
   const timeoutMs = Math.min(EXEC_MAX_MS, Math.max(1000, Number(body.timeoutMs) || EXEC_DEFAULT_MS));
   await linkDeps(meta).catch(() => {});
-  const r = await withExecSlot(() => run('bash', ['-c', command], { cwd: abs, timeoutMs, maxOut: 300_000 }));
+  const r = await withExecSlot(() =>
+    run('bash', ['-c', command], { cwd: abs, timeoutMs, maxOut: 300_000, workspaceId: meta.workspaceId, signal: ctx.signal }),
+  );
   const combined = (r.stdout + (r.stderr ? (r.stdout ? '\n' : '') + r.stderr : '')).trim();
   const { text, truncated } = capOutput(combined, Math.min(120_000, Number(body.maxOutput) || 60_000));
-  return { exitCode: r.code, timedOut: r.timedOut, durationMs: r.durationMs, output: text, truncated };
+  return { exitCode: r.code, timedOut: r.timedOut, cancelled: r.cancelled === true, durationMs: r.durationMs, output: text, truncated };
 }
 
 async function diffTool(meta, body) {
@@ -591,7 +642,32 @@ async function diffTool(meta, body) {
 
 const TS_ERROR_RE = /^(.+?)\((\d+),(\d+)\): error (TS\d+): (.*)$/;
 
-async function verifyTool(meta, body) {
+/** Tree + head + changed files, taken under the workspace lock (git index writes). */
+function snapshotTree(meta) {
+  const dir = wsDir(meta.workspaceId);
+  return withLock(`ws:${meta.workspaceId}`, async () => {
+    const files = await changedFiles(meta);
+    return {
+      files,
+      tree: (await gitOk(dir, ['write-tree'])).trim(),
+      head: (await gitOk(dir, ['rev-parse', 'HEAD'])).trim(),
+    };
+  });
+}
+
+// One verify per workspace at a time: concurrent callers (UI, agent, publish) share the result.
+const verifyJobs = new Map();
+
+function verifyTool(meta, body, ctx = {}) {
+  const id = meta.workspaceId;
+  const running = verifyJobs.get(id);
+  if (running) return running;
+  const job = verifyOnce(meta, body, ctx).finally(() => verifyJobs.delete(id));
+  verifyJobs.set(id, job);
+  return job;
+}
+
+async function verifyOnce(meta, body, ctx) {
   const st = depsState(meta);
   if (st.state === 'none') {
     return { ok: false, pending: false, log: 'no package-lock.json in depsDir — cannot typecheck', changedFiles: [] };
@@ -622,6 +698,7 @@ async function verifyTool(meta, body) {
     }
   }
 
+  const before = await snapshotTree(meta);
   const tsc = path.join(depsRoot, 'node_modules', 'typescript', 'bin', 'tsc');
   const buildInfo = path.join(CACHE, 'tsbuild', `${meta.workspaceId}.tsbuildinfo`);
   const r = await withExecSlot(() =>
@@ -630,8 +707,13 @@ async function verifyTool(meta, body) {
       env,
       timeoutMs: 900_000,
       maxOut: 2_000_000,
+      workspaceId: meta.workspaceId,
+      signal: ctx.signal,
     }),
   );
+  if (r.cancelled) {
+    return { ok: false, pending: false, cancelled: true, changedFiles: before.files.map((f) => f.path), log: 'verify cancelled by user' };
+  }
   const out = `${r.stdout}\n${r.stderr}`;
   const prefix = meta.depsDir === '.' ? '' : `${meta.depsDir}/`;
   const errors = [];
@@ -639,15 +721,15 @@ async function verifyTool(meta, body) {
     const m = line.match(TS_ERROR_RE);
     if (m) errors.push({ file: prefix + m[1].replace(/\\/g, '/'), line: Number(m[2]), code: m[4], message: m[5].slice(0, 300) });
   }
-  const files = await changedFiles(meta);
-  const changedSet = new Set(files.filter((f) => f.status !== 'D').map((f) => f.path));
+  const changedSet = new Set(before.files.filter((f) => f.status !== 'D').map((f) => f.path));
   const errorsInChanged = errors.filter((e) => changedSet.has(e.file));
   const crashed = r.timedOut || (r.code !== 0 && errors.length === 0);
   const tscOk = !crashed && errorsInChanged.length === 0;
-  const tests = body.tests === false ? null : await runRelevantTests(meta, proj, [...changedSet], env);
-  const ok = tscOk && (!tests || tests.ok);
-  const tree = (await gitOk(dir, ['write-tree'])).trim();
-  const head = (await gitOk(dir, ['rev-parse', 'HEAD'])).trim();
+  const tests = body.tests === false ? null : await runRelevantTests(meta, proj, [...changedSet], env, ctx);
+  const after = await snapshotTree(meta);
+  // Files edited while tsc ran: the result does not describe the current tree.
+  const changedDuring = after.tree !== before.tree;
+  const ok = tscOk && (!tests || tests.ok) && !changedDuring;
   const summary = [
     `tsc exit=${r.code}${r.timedOut ? ' (timeout)' : ''} in ${Math.round(r.durationMs / 1000)}s`,
     `errors total=${errors.length} · in changed files=${errorsInChanged.length} · changed files=${changedSet.size}`,
@@ -655,6 +737,7 @@ async function verifyTool(meta, body) {
     errors.length > errorsInChanged.length ? `(${errors.length - errorsInChanged.length} pre-existing errors outside changed files ignored)` : '',
     crashed ? capOutput(out, 6000).text : '',
     tests ? tests.summary : '',
+    changedDuring ? 'workspace changed while verify was running — run verify again' : '',
   ]
     .filter(Boolean)
     .join('\n');
@@ -667,14 +750,14 @@ async function verifyTool(meta, body) {
     errorsInChanged,
     changedFiles: [...changedSet],
     tests: tests ? { ok: tests.ok, files: tests.files, pass: tests.pass, fail: tests.fail } : null,
-    tree,
-    head,
+    tree: before.tree,
+    head: before.head,
     log: summary,
   };
 }
 
 /** Unit tests relevant to the diff (tests/<area>/*.test.ts) via `tsx --test`. */
-async function runRelevantTests(meta, proj, changedPaths, env) {
+async function runRelevantTests(meta, proj, changedPaths, env, ctx = {}) {
   const prefix = meta.depsDir === '.' ? '' : `${meta.depsDir}/`;
   if (!fs.existsSync(path.join(proj, 'tests'))) return { ok: true, files: [], summary: 'tests: no tests/ folder' };
   const ls = await run('rg', ['--files', '-g', '*.test.ts', '-g', '*.test.tsx', 'tests'], { cwd: proj, timeoutMs: 30_000 });
@@ -682,7 +765,14 @@ async function runRelevantTests(meta, proj, changedPaths, env) {
   const files = selectRelevantTests(changedPaths, existing, prefix);
   if (!files.length) return { ok: true, files: [], summary: 'tests: none relevant to the changed files' };
   const r = await withExecSlot(() =>
-    run('npx', ['--no-install', 'tsx', '--test', ...files], { cwd: proj, env, timeoutMs: 600_000, maxOut: 400_000 }),
+    run('npx', ['--no-install', 'tsx', '--test', ...files], {
+      cwd: proj,
+      env,
+      timeoutMs: 600_000,
+      maxOut: 400_000,
+      workspaceId: meta.workspaceId,
+      signal: ctx.signal,
+    }),
   );
   const out = `${r.stdout}\n${r.stderr}`;
   const num = (re) => Number((out.match(re) || [])[1] || 0);
@@ -726,11 +816,63 @@ async function pushTool(meta, body) {
   return { ok: true, branch: meta.branch, head: (await gitOk(dir, ['rev-parse', 'HEAD'])).trim() };
 }
 
+// ---- checkpoints (undo an agent turn) ------------------------------------------------
+// A checkpoint is a commit of the full working tree (index staged with add -A) kept under
+// refs/anvil/checkpoints/<workspace>/<ms>; restoring resets index + files to that tree.
+const CHECKPOINTS_KEPT = 60;
+const SHA_RE = /^[0-9a-f]{40}$/;
+
+function checkpointPrefix(meta) {
+  return `refs/anvil/checkpoints/${meta.workspaceId}/`;
+}
+
+async function listCheckpointRefs(meta) {
+  const r = await git(wsDir(meta.workspaceId), ['for-each-ref', '--sort=refname', '--format=%(refname) %(objectname)', checkpointPrefix(meta)]);
+  return r.stdout
+    .split('\n')
+    .filter(Boolean)
+    .map((l) => {
+      const [ref, sha] = l.split(' ');
+      return { ref, sha };
+    });
+}
+
+async function checkpointTool(meta, body) {
+  const dir = wsDir(meta.workspaceId);
+  await stageAll(dir);
+  const tree = (await gitOk(dir, ['write-tree'])).trim();
+  const head = (await gitOk(dir, ['rev-parse', 'HEAD'])).trim();
+  const label = String(body.label || 'checkpoint').replace(/[\r\n]+/g, ' ').slice(0, 200);
+  const commit = (
+    await gitOk(dir, ['-c', 'user.name=Etholys ANVIL', '-c', 'user.email=anvil@etholys.com', 'commit-tree', tree, '-p', head, '-m', `anvil checkpoint: ${label}`])
+  ).trim();
+  await gitOk(dir, ['update-ref', `${checkpointPrefix(meta)}${String(Date.now()).padStart(15, '0')}`, commit]);
+  const refs = await listCheckpointRefs(meta);
+  for (const old of refs.slice(0, Math.max(0, refs.length - CHECKPOINTS_KEPT))) {
+    await git(dir, ['update-ref', '-d', old.ref]);
+  }
+  return { checkpoint: commit, tree, head };
+}
+
+async function restoreTool(meta, body) {
+  const sha = String(body.checkpoint || '');
+  if (!SHA_RE.test(sha)) throw Object.assign(new Error('invalid checkpoint'), { status: 400 });
+  const refs = await listCheckpointRefs(meta);
+  if (!refs.some((r) => r.sha === sha)) throw Object.assign(new Error('checkpoint not found for this workspace'), { status: 404 });
+  // Safety net: the state being replaced becomes a checkpoint too (undo the undo).
+  const before = await checkpointTool(meta, { label: 'before restore' });
+  const dir = wsDir(meta.workspaceId);
+  await gitOk(dir, ['read-tree', '-u', '--reset', `${sha}^{tree}`]);
+  return { ok: true, restored: sha, previous: before.checkpoint, ...(await workspaceStatus(meta)) };
+}
+
 async function removeWorkspace(meta) {
   const baseDir = path.join(REPOS, meta.repoKey);
   await commitAll(meta, 'anvil: final checkpoint before removing workspace').catch(() => {});
+  for (const r of await listCheckpointRefs(meta).catch(() => [])) await git(baseDir, ['update-ref', '-d', r.ref]);
   await git(baseDir, ['worktree', 'remove', '--force', wsDir(meta.workspaceId)]);
   await fsp.rm(metaPath(meta.workspaceId), { force: true });
+  closeTerminal(meta.workspaceId, 'workspace removed');
   return { ok: true, removed: meta.workspaceId, branchKept: meta.branch };
 }
 
@@ -771,6 +913,16 @@ setInterval(() => {
   cleanupIdleWorkspaces().catch((e) => console.error('[anvil-runner] cleanup', e?.message || e));
 }, 6 * 3600_000).unref();
 
+setInterval(() => {
+  for (const id of reapTerminals()) console.log(`[anvil-runner] terminal closed (idle/lifetime): ${id}`);
+}, 60_000).unref();
+
+async function termOpen(meta, body) {
+  await linkDeps(meta).catch(() => {});
+  const { abs } = guardPath(meta, body.cwd || '.');
+  return openTerminal(meta.workspaceId, { cwd: abs, env: sandboxEnv(), cols: body.cols, rows: body.rows });
+}
+
 const ACTIONS = {
   status: (m) => workspaceStatus(m),
   read: readFileTool,
@@ -788,8 +940,33 @@ const ACTIONS = {
   push: pushTool,
   deps: async (m) => startDepsInstall(m),
   remove: (m) => removeWorkspace(m),
+  cancel: async (m) => cancelWorkspaceCommands(m.workspaceId),
+  checkpoint: checkpointTool,
+  restore: restoreTool,
+  'term-open': termOpen,
+  'term-input': async (m, b) => writeTerminal(m.workspaceId, b.termId, b.data),
+  'term-resize': async (m, b) => resizeTerminal(m.workspaceId, b.termId, b.cols, b.rows),
+  'term-close': async (m) => closeTerminal(m.workspaceId, 'closed by user'),
+  'term-info': async (m) => terminalInfo(m.workspaceId),
 };
-const MUTATING = new Set(['write', 'edit', 'delete', 'commit', 'sync-base', 'push', 'remove', 'verify', 'status', 'diff']);
+// verify takes the lock itself only around its git sections (tsc runs unlocked).
+const MUTATING = new Set(['write', 'edit', 'delete', 'commit', 'sync-base', 'push', 'remove', 'status', 'diff', 'checkpoint', 'restore']);
+
+/** Long-lived raw output stream of the workspace terminal (chunked). */
+function streamTerminal(meta, body, req, res) {
+  const info = terminalInfo(meta.workspaceId);
+  if (!info.open) return send(res, 404, { error: 'terminal not open' });
+  if (body.termId && body.termId !== info.termId) return send(res, 409, { error: 'terminal was restarted — reconnect' });
+  res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store' });
+  res.flushHeaders?.();
+  const unsubscribe = subscribeTerminal(
+    meta.workspaceId,
+    info.termId,
+    { write: (buf) => res.write(buf), end: () => res.end() },
+    { replay: body.replay !== false },
+  );
+  req.on('close', () => unsubscribe());
+}
 
 // ---- http -----------------------------------------------------------------------
 function authOk(req) {
@@ -835,10 +1012,17 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, await cleanupIdleWorkspaces({ maxIdleDays: Number(body.maxIdleDays) || WS_IDLE_DAYS, dryRun: body.dryRun === true }));
     }
     const m = url.pathname.match(/^\/v1\/workspaces\/([A-Za-z0-9_-]+)\/([a-z-]+)$/);
-    if (!m || !ACTIONS[m[2]]) return send(res, 404, { error: 'not found' });
+    if (!m || (!ACTIONS[m[2]] && m[2] !== 'term-stream')) return send(res, 404, { error: 'not found' });
     const meta = await loadMeta(m[1]);
-    const fn = () => ACTIONS[m[2]](meta, body);
+    if (m[2] === 'term-stream') return streamTerminal(meta, body, req, res);
+    // Caller gone (web aborted the fetch, e.g. Stop) → kill the command it started.
+    const ac = new AbortController();
+    res.on('close', () => {
+      if (!res.writableFinished) ac.abort();
+    });
+    const fn = () => ACTIONS[m[2]](meta, body, { signal: ac.signal });
     const result = MUTATING.has(m[2]) ? await withLock(`ws:${meta.workspaceId}`, fn) : await fn();
+    if (res.destroyed) return;
     return send(res, 200, result);
   } catch (e) {
     const status = Number(e?.status) || (e instanceof SyntaxError ? 400 : 500);

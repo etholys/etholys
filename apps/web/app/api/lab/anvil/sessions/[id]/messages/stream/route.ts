@@ -62,6 +62,7 @@ export async function POST(req: Request, ctx: Ctx) {
             userMessage: content,
             userId: access.userId,
             modelSelection,
+            isOwner: access.isOwner,
             onEvent: (e) => send(e.type, e),
           });
           send('result', { blocked: result.blocked, messageId: result.message.id });

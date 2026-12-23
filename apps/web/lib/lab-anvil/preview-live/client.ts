@@ -24,6 +24,7 @@ export type PreviewStatus = {
 export type PreviewFetchResult = {
   path: string;
   status: number;
+  loggedIn?: boolean;
   location: string | null;
   contentType: string;
   bytes: number;
@@ -95,8 +96,16 @@ export function stopSessionPreview(sessionId: string, reason = 'stopped by user'
   return previewCall<PreviewStatus>('/v1/preview/stop', { workspaceId: sessionId, reason });
 }
 
-export function fetchSessionPreview(sessionId: string, path: string): Promise<PreviewFetchResult> {
-  return previewCall<PreviewFetchResult>('/v1/preview/fetch', { workspaceId: sessionId, path }, 320_000);
+export function fetchSessionPreview(
+  sessionId: string,
+  path: string,
+  opts: { anonymous?: boolean } = {},
+): Promise<PreviewFetchResult> {
+  return previewCall<PreviewFetchResult>(
+    '/v1/preview/fetch',
+    { workspaceId: sessionId, path, anonymous: opts.anonymous === true },
+    320_000,
+  );
 }
 
 /** URL de abertura (handshake de 2 min) para quem já passou o controlo de acesso ao projeto. */

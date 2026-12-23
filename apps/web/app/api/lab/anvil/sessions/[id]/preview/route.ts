@@ -14,6 +14,7 @@ import {
   startSessionPreview,
   stopSessionPreview,
 } from '@/lib/lab-anvil/preview-live/client';
+import { longJsonResponse } from '@/lib/lab-anvil/long-response';
 
 type Ctx = { params: Promise<{ id: string }> };
 
@@ -74,15 +75,22 @@ export async function POST(req: Request, ctx: Ctx) {
       return NextResponse.json({ preview: previewViewForSession(await stopSessionPreview(r.session.id), r.session.id) });
     }
     if (body.action === 'start' || body.action === 'restart') {
-      await ensureSessionWorkspace(r.session.id, r.session.project);
-      const out = await startSessionPreview(r.session.id, {
-        resetDb: body.resetDb === true && r.access.isOwner,
-        restart: body.action === 'restart',
+      const { session, access } = r;
+      // Primeiro clone da sessão pode demorar: SSE com pings quando o browser o pede.
+      return longJsonResponse(req, async () => {
+        try {
+          await ensureSessionWorkspace(session.id, session.project);
+          const out = await startSessionPreview(session.id, {
+            resetDb: body.resetDb === true && access.isOwner,
+            restart: body.action === 'restart',
+          });
+          if (out.depsPending) return { status: 202, body: { depsPending: out.depsPending } };
+          return { status: 200, body: { preview: previewViewForSession(out.status!, session.id) } };
+        } catch (e) {
+          const res = fail(e);
+          return { status: res.status, body: await res.json() };
+        }
       });
-      if (out.depsPending) {
-        return NextResponse.json({ depsPending: out.depsPending }, { status: 202 });
-      }
-      return NextResponse.json({ preview: previewViewForSession(out.status!, r.session.id) });
     }
     return NextResponse.json({ error: 'action inválida' }, { status: 400 });
   } catch (e) {

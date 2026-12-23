@@ -26,6 +26,7 @@ async function main() {
       create: { userId: user.id, companyId: company.id, role: 'ADMIN', isDefault: true },
     });
     console.log(`seed ok: ${email} · company ${company.id}`);
+    console.log(`ANVIL_PREVIEW_USER_ID=${user.id}`);
   } finally {
     await prisma.$disconnect();
   }

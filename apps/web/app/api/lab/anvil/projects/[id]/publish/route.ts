@@ -10,6 +10,7 @@ import {
 } from '@/lib/lab-anvil/git-sync';
 import { usesRunnerWorkspace } from '@/lib/lab-anvil/runner/workspace';
 import { evaluateWorkspaceGate, publishSessionWorkspace } from '@/lib/lab-anvil/runner/publish';
+import { longJsonResponse } from '@/lib/lab-anvil/long-response';
 
 type Ctx = { params: Promise<{ id: string }> };
 
@@ -108,33 +109,30 @@ export async function POST(req: Request, ctx: Ctx) {
     typeof body.sessionId === 'string' ? body.sessionId : null,
   );
   if (runnerSession) {
-    try {
-      const result = await publishSessionWorkspace({
-        projectId,
-        sessionId: runnerSession.id,
-        isOwner: access.isOwner,
-        authorName: access.email.split('@')[0] || 'anvil',
-        authorEmail: access.email,
-        title: typeof body.title === 'string' ? body.title : undefined,
-        body: typeof body.body === 'string' ? body.body : undefined,
-        verifyOverride,
-        allowMigrations,
-        merge: body.merge === true,
-        ship: body.ship === true,
-      });
-      if (!result.ok) {
-        return NextResponse.json(
-          { error: 'error' in result ? result.error : 'Publish bloqueado', ...result },
-          { status: 400 },
-        );
+    // Pode correr verify + merge + push + PR (minutos): SSE com pings quando o browser o pede.
+    return longJsonResponse(req, async () => {
+      try {
+        const result = await publishSessionWorkspace({
+          projectId,
+          sessionId: runnerSession.id,
+          isOwner: access.isOwner,
+          authorName: access.email.split('@')[0] || 'anvil',
+          authorEmail: access.email,
+          title: typeof body.title === 'string' ? body.title : undefined,
+          body: typeof body.body === 'string' ? body.body : undefined,
+          verifyOverride,
+          allowMigrations,
+          merge: body.merge === true,
+          ship: body.ship === true,
+        });
+        if (!result.ok) {
+          return { status: 400, body: { error: 'error' in result ? result.error : 'Publish bloqueado', ...result } };
+        }
+        return { status: 200, body: result };
+      } catch (e) {
+        return { status: 400, body: { error: e instanceof Error ? e.message : 'Erro no publish' } };
       }
-      return NextResponse.json(result);
-    } catch (e) {
-      return NextResponse.json(
-        { error: e instanceof Error ? e.message : 'Erro no publish' },
-        { status: 400 },
-      );
-    }
+    });
   }
 
   const skipPr = body.skipPr === true;

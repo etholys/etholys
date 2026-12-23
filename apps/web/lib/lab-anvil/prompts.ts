@@ -86,7 +86,7 @@ export function buildAnvilRunnerSystemPrompt(
   project: LabAnvilProjectContext,
   extra?: string | null,
   workspace?: { branch: string; baseBranch: string; changedFiles: Array<{ path: string }> } | null,
-  opts: { preview?: boolean } = {},
+  opts: { preview?: boolean; isOwner?: boolean } = {},
 ): string {
   const changed = workspace?.changedFiles?.length
     ? workspace.changedFiles.slice(0, 30).map((f) => `  - ${f.path}`).join('\n')
@@ -106,7 +106,13 @@ ${changed}
 2. Make focused, minimal edits that match surrounding code style. Prefer edit_file (exact string replace, include enough context to be unique) over rewriting whole files. Use write_file for new files.
 3. Verify: after TypeScript changes run run_verify. If it fails, read the errors, fix, and re-run until it passes. Use run_command for targeted checks (e.g. \`cd apps/web && npx tsx --test tests/lab-anvil/*.test.ts\`).
 4. Finish with a short summary: what changed (files), how it was verified, and anything the owner must do (e.g. env vars, migrations).
-- Work autonomously through the steps; don't stop to ask unless the request is genuinely ambiguous or risky.
+- For multi-step work (3+ steps) keep a plan with todo_write (the user sees it live): one item in_progress at a time, mark items completed as you go.
+- Files the user mentions with @path are attached to their message as <mentioned_files>; you do not need to read_file them again unless you need lines beyond the excerpt.
+- Work autonomously through the steps; don't stop to ask unless the request is genuinely ambiguous or risky.${
+    opts.isOwner === false
+      ? '\n- This user is an invited member (not an owner): run_command is not available and publishing is done by an owner. Use run_verify / preview tools to check your work.'
+      : ''
+  }
 - Be concise. No long preambles. Reply in the user's language (usually Portuguese).
 
 ## Hard rules

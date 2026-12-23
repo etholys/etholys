@@ -4,6 +4,7 @@
 
 import { recordLlmUsage, usageFromAnthropicResponse } from '@/lib/llm-usage';
 import type { LlmUsageSnapshot } from '@/lib/llm-usage';
+import { AnthropicStreamAccumulator, AnthropicStreamError, drainSseBuffer } from '@/lib/llm-anthropic-stream';
 
 const ANTHROPIC_API_ROOT = 'https://api.anthropic.com/v1';
 const ANTHROPIC_VERSION = '2023-06-01';
@@ -758,6 +759,129 @@ export async function llmGenerateToolTurn(opts: {
       if (lastError instanceof LlmProviderError && lastError.code === 'auth') throw lastError;
       if (isModelNotFoundError(lastError.message)) continue;
       if (lastError instanceof LlmProviderError && lastError.code === 'billing') continue;
+    }
+  }
+
+  if (lastError instanceof LlmProviderError) throw lastError;
+  throw new LlmProviderError('unavailable', {
+    providerDetail: lastError?.message?.slice(0, 400) || 'tool turn failed',
+  });
+}
+
+/**
+ * Igual a `llmGenerateToolTurn`, mas com `stream: true`: chama `onTextDelta` a cada pedaço de
+ * texto. Só tenta o modelo seguinte se ainda não saiu texto (a UI já o mostrou).
+ */
+export async function llmStreamToolTurn(opts: {
+  systemInstruction: string;
+  messages: LlmAnthropicTurnMessage[];
+  tools: LlmClientToolDefinition[];
+  maxOutputTokens?: number;
+  temperature?: number;
+  model?: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  onTextDelta?: (text: string) => void;
+}): Promise<LlmToolTurnResult> {
+  const preferred = opts.model?.trim();
+  const pool = getLlmModelCandidates();
+  const models = preferred ? [preferred, ...pool.filter((m) => m !== preferred)] : pool;
+  let lastError: Error | null = null;
+
+  for (const model of models) {
+    let emitted = false;
+    try {
+      const key = getLlmApiKey();
+      const maxOut = clampMaxTokens(opts.maxOutputTokens ?? getLlmMaxOutputTokens());
+      const body: Record<string, unknown> = {
+        model,
+        max_tokens: maxOut,
+        stream: true,
+        system: [{ type: 'text', text: opts.systemInstruction, cache_control: { type: 'ephemeral' } }],
+        messages: withCacheBreakpoint(trimToolTurnMessages(opts.messages, 120)),
+        tools: opts.tools.map((t, i) =>
+          i === opts.tools.length - 1 ? { ...t, cache_control: { type: 'ephemeral' } } : t,
+        ),
+      };
+      if (!usesAdaptiveThinking(model)) {
+        body.temperature = opts.temperature ?? 0.2;
+      }
+
+      const response = await fetch(`${ANTHROPIC_API_ROOT}/messages`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': key,
+          'anthropic-version': ANTHROPIC_VERSION,
+        },
+        body: JSON.stringify(body),
+        signal: withAbortSignal(opts.signal, opts.timeoutMs ?? LLM_FETCH_TIMEOUT_MS),
+      });
+
+      if (!response.ok || !response.body) {
+        const errText = await response.text().catch(() => '');
+        if (isBillingLlmError(errText)) {
+          throw new LlmProviderError('billing', { httpStatus: response.status, providerDetail: errText.slice(0, 800) });
+        }
+        if (isAuthLlmError(response.status, errText)) {
+          throw new LlmProviderError('auth', { httpStatus: response.status, providerDetail: errText.slice(0, 800) });
+        }
+        const kind: LlmErrorCode = shouldTryNextModel(response.status, errText) ? 'provider' : 'unavailable';
+        throw new LlmProviderError(kind, { httpStatus: response.status, providerDetail: errText.slice(0, 800) });
+      }
+
+      const acc = new AnthropicStreamAccumulator();
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      try {
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const drained = drainSseBuffer(buf);
+          buf = drained.rest;
+          for (const ev of drained.events) {
+            let piece: string;
+            try {
+              piece = acc.apply(ev);
+            } catch (e) {
+              throw new LlmProviderError(
+                e instanceof AnthropicStreamError && /overloaded|api_error/.test(e.errorType) ? 'provider' : 'unavailable',
+                { providerDetail: `${model}: ${e instanceof Error ? e.message : String(e)}`.slice(0, 800) },
+              );
+            }
+            if (piece) {
+              emitted = true;
+              opts.onTextDelta?.(piece);
+            }
+          }
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      if (!acc.done && !acc.stopReason) {
+        throw new LlmProviderError('provider', { providerDetail: `stream ended early (${model})` });
+      }
+
+      const blocks = acc.content;
+      const { text, toolUses } = extractToolUsesAndText(blocks);
+      if (!text.trim() && toolUses.length === 0) {
+        throw new LlmProviderError('provider', {
+          providerDetail: `empty tool turn (${model}, ${acc.stopReason || '?'})`,
+        });
+      }
+      const usage = usageFromAnthropicResponse(model, acc.usage, 0);
+      recordLlmUsage(usage);
+      return { contentBlocks: blocks, text, stopReason: acc.stopReason || 'end_turn', toolUses, usage, model };
+    } catch (e: unknown) {
+      lastError = e instanceof Error ? e : new Error(String(e));
+      if (opts.signal?.aborted) throw lastError;
+      if (emitted) throw lastError;
+      if (lastError instanceof LlmProviderError && lastError.code === 'auth') throw lastError;
+      if (isModelNotFoundError(lastError.message)) continue;
+      if (lastError instanceof LlmProviderError && lastError.code === 'billing') continue;
+      if (lastError instanceof LlmProviderError && lastError.code === 'provider') continue;
     }
   }
 

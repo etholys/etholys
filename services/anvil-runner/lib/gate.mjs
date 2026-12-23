@@ -58,6 +58,36 @@ export function parseCookies(header) {
   return out;
 }
 
+/**
+ * The preview is embedded in app.etholys.com (cross-site iframe). Over https, app cookies become
+ * `SameSite=None; Secure; Partitioned` so the session survives third-party-cookie blocking (CHIPS).
+ */
+export function rewriteSetCookie(cookie, https) {
+  if (!https) return cookie;
+  const parts = String(cookie)
+    .split(';')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .filter((p) => !/^(samesite|partitioned|secure)(=|$)/i.test(p));
+  return [...parts, 'Secure', 'SameSite=None', 'Partitioned'].join('; ');
+}
+
+/** `next dev` builds absolute redirects from its own listen address; map them to the public origin. */
+export function rewriteLocation(location, publicOrigin, appPort) {
+  if (!location) return location;
+  const m = String(location).match(/^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?(\/.*)?$/i);
+  if (!m) return location;
+  if (m[2] && appPort && m[2] !== `:${appPort}`) return location;
+  return `${publicOrigin}${m[3] || '/'}`;
+}
+
+/** Log lines that are expected inside the offline preview (no internet) — not app errors. */
+export function isPreviewNoise(line) {
+  return /fonts\.googleapis\.com|Google Fonts|Failed to (download|fetch) `|Browserslist|update-browserslist-db|^\s*(\S+\s+)?at .+:\d+:\d+\)?$|EAI_AGAIN|errno: |code: '|type: 'system'|^\S+\s+\}$/.test(
+    String(line),
+  );
+}
+
 /** Drop one cookie from a Cookie header so the previewed app never sees the gate token. */
 export function stripCookie(header, name) {
   return String(header || '')

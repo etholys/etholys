@@ -3,6 +3,7 @@ export const dynamic = 'force-dynamic';
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { requireAnvilAccess, canAccessProject } from '@/lib/lab-anvil/access';
+import { isAgentTurnRunning } from '@/lib/lab-anvil/agent/abort-registry';
 
 type Ctx = { params: Promise<{ id: string }> };
 
@@ -28,5 +29,5 @@ export async function GET(_req: Request, ctx: Ctx) {
     return NextResponse.json({ error: 'Sem acesso' }, { status: 403 });
   }
 
-  return NextResponse.json({ session });
+  return NextResponse.json({ session, running: isAgentTurnRunning(session.id) });
 }

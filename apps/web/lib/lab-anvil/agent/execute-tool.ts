@@ -6,7 +6,8 @@ import {
 } from '../sandbox-fs';
 import { runProjectVerify, runWorkspaceVerify } from '../safety/verify';
 import type { VerifyOutcome } from '../safety/verify';
-import { workspaceAction, RunnerError } from '../runner/client';
+import { workspaceAction as rawWorkspaceAction, RunnerError } from '../runner/client';
+import { normalizeTodos } from './tool-definitions';
 import {
   fetchSessionPreview,
   previewStatus,
@@ -22,6 +23,8 @@ export type ToolExecutionContext = {
   /** Sessão ANVIL — workspace do runner quando `runner=true`. */
   sessionId?: string;
   runner?: boolean;
+  /** Stop: aborta o pedido ao runner (que mata o comando em curso). */
+  signal?: AbortSignal;
 };
 
 const MAX_GREP_RESULTS = 40;
@@ -38,6 +41,10 @@ export async function executeAnvilTool(
   name: string,
   input: Record<string, unknown>,
 ): Promise<string> {
+  if (name === 'todo_write') {
+    const todos = normalizeTodos(input);
+    return JSON.stringify({ ok: true, todos: todos.length });
+  }
   if (ctx.runner && ctx.sessionId) {
     return executeRunnerTool(ctx, name, input);
   }
@@ -70,6 +77,8 @@ async function executeRunnerTool(
   input: Record<string, unknown>,
 ): Promise<string> {
   const ws = ctx.sessionId as string;
+  const workspaceAction = <T>(id: string, action: string, body: Record<string, unknown> = {}, timeoutMs?: number) =>
+    rawWorkspaceAction<T>(id, action, body, timeoutMs, ctx.signal);
   try {
     switch (name) {
       case 'read_file': {
@@ -129,10 +138,11 @@ async function executeRunnerTool(
         const r = await workspaceAction<{
           exitCode: number;
           timedOut: boolean;
+          cancelled?: boolean;
           durationMs: number;
           output: string;
         }>(ws, 'exec', { command: input.command, cwd: str(input.cwd), timeoutMs: timeoutSec * 1000 }, timeoutSec * 1000 + 30_000);
-        return `exit=${r.exitCode}${r.timedOut ? ' (TIMEOUT)' : ''} ${Math.round(r.durationMs / 100) / 10}s\n${r.output || '(no output)'}`;
+        return `exit=${r.exitCode}${r.timedOut ? ' (TIMEOUT)' : ''}${r.cancelled ? ' (CANCELLED)' : ''} ${Math.round(r.durationMs / 100) / 10}s\n${r.output || '(no output)'}`;
       }
       case 'git_diff': {
         const r = await workspaceAction<{ stat: string; patch: string; truncated: boolean }>(ws, 'diff', {
@@ -143,7 +153,7 @@ async function executeRunnerTool(
         return `${r.stat || '(no changes)'}\n${r.patch}${r.truncated ? '\n…(diff truncated)' : ''}`;
       }
       case 'run_verify': {
-        const outcome = await runWorkspaceVerify({ projectId: ctx.projectId, sessionId: ws });
+        const outcome = await runWorkspaceVerify({ projectId: ctx.projectId, sessionId: ws, signal: ctx.signal });
         return JSON.stringify({ ok: outcome.ok, pending: outcome.pending === true, log: outcome.log });
       }
       case 'get_workspace_status':
@@ -171,7 +181,7 @@ async function executeRunnerTool(
         });
       }
       case 'preview_fetch': {
-        const r = await fetchSessionPreview(ws, String(input.path || '/'));
+        const r = await fetchSessionPreview(ws, String(input.path || '/'), { anonymous: input.anonymous === true });
         return JSON.stringify(r);
       }
       default:

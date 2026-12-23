@@ -4,6 +4,8 @@ import { useApp } from '@/app/providers';
 import Link from 'next/link';
 import { useParams } from 'next/navigation';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import dynamic from 'next/dynamic';
+import { postLongJson, readSse } from '@/lib/lab-anvil/client-fetch';
 import {
   Hammer,
   Send,
@@ -22,7 +24,15 @@ import {
   ShieldCheck,
   Square,
   MonitorPlay,
+  Undo2,
+  ListTodo,
+  CheckCircle2,
+  Circle,
 } from 'lucide-react';
+
+const AnvilTerminal = dynamic(() => import('./anvil-terminal'), { ssr: false });
+
+type Todo = { content: string; status: 'pending' | 'in_progress' | 'completed' | 'cancelled' };
 
 function isFileWorkspace(kind: string | undefined): boolean {
   return kind === 'sandbox' || kind === 'etholys_monorepo' || kind === 'external_repo';
@@ -39,8 +49,20 @@ type LiveStep = {
   input?: string;
   output?: string;
   text?: string;
+  /** Texto do modelo ainda a chegar (streaming token a token). */
+  streaming?: boolean;
   done?: boolean;
 };
+
+/** Junta um pedaço de texto ao passo de texto em streaming da mesma iteração (ou cria um). */
+function appendTextDelta(steps: LiveStep[], iteration: number, text: string): LiveStep[] {
+  const id = `t-${iteration}`;
+  const last = steps[steps.length - 1];
+  if (last && last.id === id) {
+    return [...steps.slice(0, -1), { ...last, text: `${last.text || ''}${text}` }];
+  }
+  return [...steps, { id, kind: 'text', text, streaming: true }];
+}
 
 type PreviewView = {
   phase: 'idle' | 'preparing' | 'starting' | 'running' | 'error';
@@ -66,37 +88,6 @@ type WorkspaceStatus = {
   changedFiles: Array<{ status: string; path: string }>;
   deps: { state: string };
 };
-
-async function readSse(
-  body: ReadableStream<Uint8Array>,
-  onEvent: (event: string, data: unknown) => void,
-): Promise<void> {
-  const reader = body.getReader();
-  const decoder = new TextDecoder();
-  let buf = '';
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buf += decoder.decode(value, { stream: true });
-    let idx: number;
-    while ((idx = buf.indexOf('\n\n')) >= 0) {
-      const chunk = buf.slice(0, idx);
-      buf = buf.slice(idx + 2);
-      let event = 'message';
-      const dataLines: string[] = [];
-      for (const line of chunk.split('\n')) {
-        if (line.startsWith('event: ')) event = line.slice(7).trim();
-        else if (line.startsWith('data: ')) dataLines.push(line.slice(6));
-      }
-      if (!dataLines.length) continue;
-      try {
-        onEvent(event, JSON.parse(dataLines.join('\n')));
-      } catch {
-        /* ignore malformed chunk */
-      }
-    }
-  }
-}
 
 function summarizeToolInput(input: unknown): string {
   if (!input || typeof input !== 'object') return '';
@@ -144,6 +135,10 @@ type Message = {
     modelSelection?: string;
     modelRouting?: Array<{ model: string; tier?: string; auto?: boolean; reason?: string }>;
     estimatedUsd?: number;
+    checkpoint?: string;
+    todos?: Todo[];
+    toolName?: string;
+    stoppedByUser?: boolean;
   } | null;
   createdAt: string;
 };
@@ -257,11 +252,14 @@ export default function AnvilProjectPage() {
   const [wsEnabled, setWsEnabled] = useState<boolean | null>(null);
   const [wsStatus, setWsStatus] = useState<WorkspaceStatus | null>(null);
   const [wsDiff, setWsDiff] = useState('');
-  const [wsBusy, setWsBusy] = useState<'status' | 'diff' | 'exec' | null>(null);
-  const [termCmd, setTermCmd] = useState('');
-  const [termLog, setTermLog] = useState<
-    Array<{ cmd: string; output: string; exitCode: number; timedOut?: boolean }>
-  >([]);
+  const [wsBusy, setWsBusy] = useState<'status' | 'diff' | null>(null);
+  const [todos, setTodos] = useState<Todo[]>([]);
+  const [interrupted, setInterrupted] = useState(false);
+  const [undoBusy, setUndoBusy] = useState<string | null>(null);
+  const [mention, setMention] = useState<{ start: number; query: string; items: string[]; index: number } | null>(
+    null,
+  );
+  const inputRef = useRef<HTMLTextAreaElement>(null);
   const [publishResult, setPublishResult] = useState<{
     prUrl?: string;
     prNumber?: number;
@@ -290,8 +288,14 @@ export default function AnvilProjectPage() {
     const res = await fetch(`/api/lab/anvil/sessions/${id}`);
     if (!res.ok) return;
     const data = await res.json();
+    const msgs: Message[] = data.session.messages || [];
     setSessionId(id);
-    setMessages(data.session.messages || []);
+    setMessages(msgs);
+    const lastTodos = [...msgs].reverse().find((m) => m.role === 'tool' && Array.isArray(m.metaJson?.todos));
+    setTodos(lastTodos?.metaJson?.todos || []);
+    // Turno sem resposta final e já sem loop no servidor ⇒ foi interrompido (ex.: reinício do web).
+    const last = msgs[msgs.length - 1];
+    setInterrupted(!data.running && !!last && last.role !== 'assistant' && last.metaJson?.toolName !== 'undo');
   }, []);
 
   const loadFiles = useCallback(async () => {
@@ -532,13 +536,11 @@ export default function AnvilProjectPage() {
     setGitBusy('verify');
     setError('');
     try {
-      const res = await fetch(`/api/lab/anvil/projects/${projectId}/test/verify`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ scope, sessionId: wsEnabled ? sessionId : undefined }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
+      const { ok, data } = await postLongJson<{ outcome?: unknown }>(
+        `/api/lab/anvil/projects/${projectId}/test/verify`,
+        { scope, sessionId: wsEnabled !== false ? sessionId || undefined : undefined },
+      );
+      if (!ok) {
         setError(data.error || 'Verify falhou');
         return;
       }
@@ -609,11 +611,16 @@ export default function AnvilProjectPage() {
   useEffect(() => {
     setWsStatus(null);
     setWsDiff('');
-    setTermLog([]);
     setPublishResult(null);
     setLivePreview(null);
     setPreviewFrame(null);
+    setMention(null);
   }, [sessionId]);
+
+  // Erros de um separador não ficam pendurados nos outros.
+  useEffect(() => {
+    setError('');
+  }, [tab]);
 
   useEffect(() => {
     if (!sessionId || !project || !isGitWorkspace(project.workspaceKind)) return;
@@ -667,6 +674,9 @@ export default function AnvilProjectPage() {
 
     const text = input.trim();
     setInput('');
+    setMention(null);
+    setInterrupted(false);
+    setError('');
     setSending(true);
     setMessages((prev) => [
       ...prev,
@@ -702,8 +712,19 @@ export default function AnvilProjectPage() {
                 s.id === String(d.id) ? { ...s, output: String(d.output || '').slice(0, 1500), done: true } : s,
               ),
             );
+          } else if (event === 'text_delta') {
+            setLiveSteps((prev) => appendTextDelta(prev, Number(d.iteration) || 0, String(d.text || '')));
           } else if (event === 'assistant_text') {
-            setLiveSteps((prev) => [...prev, { id: `t-${prev.length}`, kind: 'text', text: String(d.text || '') }]);
+            const id = `t-${Number(d.iteration) || 0}`;
+            setLiveSteps((prev) =>
+              prev.some((s) => s.id === id)
+                ? prev.map((s) => (s.id === id ? { ...s, text: String(d.text || ''), streaming: false } : s))
+                : [...prev, { id, kind: 'text', text: String(d.text || '') }],
+            );
+          } else if (event === 'todos') {
+            setTodos(Array.isArray(d.todos) ? (d.todos as Todo[]) : []);
+          } else if (event === 'stopped') {
+            setLiveSteps((prev) => prev.map((s) => ({ ...s, streaming: false, done: true })));
           } else if (event === 'model') {
             setLiveModel(`${String(d.model)} · ${String(d.tier)}`);
           } else if (event === 'workspace') {
@@ -752,22 +773,42 @@ export default function AnvilProjectPage() {
     setPreviewBusy(true);
     setError('');
     try {
-      const res = await fetch(`/api/lab/anvil/sessions/${sessionId}/preview`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
+      const { ok, data } = await postLongJson<{ preview?: PreviewView; depsPending?: string }>(
+        `/api/lab/anvil/sessions/${sessionId}/preview`,
+        { action },
+      );
+      if (!ok) {
         setError(data.error || 'Erro no preview');
         return;
       }
       if (action !== 'start' || !previewFrame) setPreviewFrame(null);
-      setLivePreview({ enabled: true, preview: data.preview, depsPending: data.depsPending });
+      setLivePreview((prev) => ({
+        enabled: true,
+        preview: data.preview ?? prev?.preview,
+        depsPending: data.depsPending,
+      }));
     } finally {
       setPreviewBusy(false);
     }
   };
+
+  // Dependências a instalar: volta a tentar «Iniciar» sozinho a cada 20 s (até ~15 min).
+  const depsPending = livePreview?.depsPending;
+  const previewActionRef = useRef(previewAction);
+  previewActionRef.current = previewAction;
+  useEffect(() => {
+    if (!depsPending || tab !== 'preview') return;
+    let tries = 0;
+    const iv = setInterval(() => {
+      tries += 1;
+      if (tries > 45) {
+        clearInterval(iv);
+        return;
+      }
+      previewActionRef.current('start');
+    }, 20_000);
+    return () => clearInterval(iv);
+  }, [depsPending, tab]);
 
   const openPreviewTab = async () => {
     if (!sessionId) return;
@@ -822,28 +863,81 @@ export default function AnvilProjectPage() {
     }
   };
 
-  const runTerminal = async () => {
-    if (!sessionId || !termCmd.trim()) return;
-    const cmd = termCmd.trim();
-    setTermCmd('');
-    setWsBusy('exec');
+  /** Repõe o workspace ao estado antes do turno desta mensagem (o estado actual fica num checkpoint). */
+  const undoToCheckpoint = async (msg: Message) => {
+    const checkpoint = msg.metaJson?.checkpoint;
+    if (!sessionId || !checkpoint) return;
+    if (
+      !confirm(
+        t(
+          '¿Deshacer los cambios del workspace desde este mensaje? (el estado actual queda guardado y se puede recuperar)',
+          'Desfazer as alterações do workspace desde esta mensagem? (o estado actual fica guardado e pode ser recuperado)',
+          'Undo workspace changes since this message? (the current state is saved and can be restored)',
+        ),
+      )
+    ) {
+      return;
+    }
+    setUndoBusy(msg.id);
+    setError('');
     try {
       const res = await fetch(`/api/lab/anvil/sessions/${sessionId}/workspace`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'exec', command: cmd, timeoutSec: 300 }),
+        body: JSON.stringify({ action: 'restore', checkpoint }),
       });
-      const data = await res.json();
-      setTermLog((prev) => [
-        ...prev.slice(-30),
-        res.ok
-          ? { cmd, output: data.result.output, exitCode: data.result.exitCode, timedOut: data.result.timedOut }
-          : { cmd, output: data.error || 'erro', exitCode: -1 },
-      ]);
-      await loadWorkspace(sessionId);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(data.error || 'Erro ao desfazer');
+        return;
+      }
+      if (data.status) setWsStatus(data.status);
+      setWsDiff('');
+      await loadSession(sessionId);
     } finally {
-      setWsBusy(null);
+      setUndoBusy(null);
     }
+  };
+
+  // @ficheiro: autocomplete a partir do glob do workspace da sessão.
+  const updateMention = (value: string, caret: number) => {
+    const before = value.slice(0, caret);
+    const m = before.match(/(^|\s)@([A-Za-z0-9_.\-/[\]()]*)$/);
+    if (!m || !sessionId || m[2].length < 2) {
+      setMention(null);
+      return;
+    }
+    setMention((cur) => ({ start: caret - m[2].length - 1, query: m[2], items: cur?.items || [], index: 0 }));
+  };
+
+  useEffect(() => {
+    if (!mention?.query || !sessionId) return;
+    const q = mention.query;
+    const timer = setTimeout(async () => {
+      const res = await fetch(`/api/lab/anvil/sessions/${sessionId}/workspace`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'files', q }),
+      }).catch(() => null);
+      const data = res?.ok ? await res.json().catch(() => ({})) : {};
+      setMention((cur) => (cur && cur.query === q ? { ...cur, items: data.files || [], index: 0 } : cur));
+    }, 180);
+    return () => clearTimeout(timer);
+  }, [mention?.query, sessionId]);
+
+  const pickMention = (path: string) => {
+    if (!mention) return;
+    const end = mention.start + 1 + mention.query.length;
+    const next = `${input.slice(0, mention.start)}@${path} ${input.slice(end)}`;
+    setInput(next);
+    setMention(null);
+    requestAnimationFrame(() => {
+      const el = inputRef.current;
+      if (!el) return;
+      const pos = mention.start + path.length + 2;
+      el.focus();
+      el.setSelectionRange(pos, pos);
+    });
   };
 
   const publishWorkspace = async (mode: 'pr' | 'merge_ship') => {
@@ -864,20 +958,21 @@ export default function AnvilProjectPage() {
     setError('');
     setPublishResult(null);
     try {
-      const res = await fetch(`/api/lab/anvil/projects/${projectId}/publish`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          sessionId,
-          title: prTitle.trim() || undefined,
-          verifyOverride: verifyOverride && isOwner,
-          merge: mode === 'merge_ship',
-          ship: mode === 'merge_ship',
-        }),
+      const { ok, data } = await postLongJson<{
+        gate?: { ok: boolean; blockedReasons: string[]; warnings: string[] };
+        conflicts?: string[];
+        pr?: { url?: string; number?: number };
+        merged?: { merged?: boolean };
+        deploy?: { ok?: boolean };
+      }>(`/api/lab/anvil/projects/${projectId}/publish`, {
+        sessionId,
+        title: prTitle.trim() || undefined,
+        verifyOverride: verifyOverride && isOwner,
+        merge: mode === 'merge_ship',
+        ship: mode === 'merge_ship',
       });
-      const data = await res.json();
       if (data.gate) setPublishGate(data.gate);
-      if (!res.ok) {
+      if (!ok) {
         setError(
           [data.error || 'Publish bloqueado', ...(data.conflicts?.length ? [`Conflitos: ${data.conflicts.join(', ')}`] : [])].join(' — '),
         );
@@ -1088,7 +1183,25 @@ export default function AnvilProjectPage() {
                         : 'bg-amber-500/5 border border-amber-500/10 text-slate-200 mr-4'
                   }`}
                 >
-                  <div className="text-[10px] uppercase text-slate-500 mb-1">{m.role}</div>
+                  <div className="text-[10px] uppercase text-slate-500 mb-1 flex items-center justify-between gap-2">
+                    <span>{m.role}</span>
+                    {m.role === 'user' && m.metaJson?.checkpoint && wsEnabled !== false && (
+                      <button
+                        type="button"
+                        onClick={() => undoToCheckpoint(m)}
+                        disabled={sending || undoBusy !== null}
+                        title={t(
+                          'Deshacer los cambios del agente desde este mensaje',
+                          'Desfazer as alterações do agente desde esta mensagem',
+                          'Undo the agent changes since this message',
+                        )}
+                        className="normal-case flex items-center gap-1 text-[10px] text-slate-400 hover:text-amber-300 disabled:opacity-40"
+                      >
+                        {undoBusy === m.id ? <Loader2 className="w-3 h-3 animate-spin" /> : <Undo2 className="w-3 h-3" />}
+                        {t('Deshacer hasta aquí', 'Desfazer até aqui', 'Undo to here')}
+                      </button>
+                    )}
+                  </div>
                   {m.role === 'tool' ? m.content.slice(0, 1200) : m.content}
                   {m.metaJson?.modelRouting && m.metaJson.modelRouting.length > 0 && (
                     <p className="mt-2 text-[11px] text-slate-500">
@@ -1167,6 +1280,7 @@ export default function AnvilProjectPage() {
                         className="rounded-xl px-4 py-3 text-sm whitespace-pre-wrap bg-amber-500/5 border border-amber-500/10 text-slate-200 mr-4"
                       >
                         {s.text}
+                        {s.streaming && <span className="inline-block w-2 h-4 ml-0.5 align-text-bottom bg-amber-400/80 animate-pulse" />}
                       </div>
                     ) : (
                       <details
@@ -1198,8 +1312,52 @@ export default function AnvilProjectPage() {
                   ANVIL…{liveModel ? <span className="text-xs text-slate-500">{liveModel}</span> : null}
                 </div>
               )}
+              {interrupted && !sending && (
+                <div className="text-xs text-amber-200/90 bg-amber-500/10 border border-amber-500/20 rounded-lg px-3 py-2">
+                  {t(
+                    'El último turno se interrumpió (reinicio del servidor o conexión perdida). Lo hecho está en el workspace — escribe «continúa» para seguir.',
+                    'O último turno foi interrompido (reinício do servidor ou ligação perdida). O que foi feito está no workspace — escreve «continua» para seguir.',
+                    'The last turn was interrupted (server restart or lost connection). Work so far is in the workspace — type “continue” to resume.',
+                  )}
+                </div>
+              )}
               <div ref={bottomRef} />
             </div>
+            {todos.length > 0 && (
+              <div className="border-t border-slate-800 px-4 py-2 max-h-40 overflow-y-auto">
+                <p className="text-[10px] uppercase text-slate-500 flex items-center gap-1.5 mb-1">
+                  <ListTodo className="w-3 h-3 text-amber-400" />
+                  {t('Plan', 'Plano', 'Plan')} · {todos.filter((x) => x.status === 'completed').length}/{todos.length}
+                </p>
+                <ul className="space-y-0.5">
+                  {todos.map((td, i) => (
+                    <li
+                      key={i}
+                      className={`text-xs flex items-start gap-2 ${
+                        td.status === 'completed'
+                          ? 'text-slate-500 line-through'
+                          : td.status === 'in_progress'
+                            ? 'text-amber-200'
+                            : td.status === 'cancelled'
+                              ? 'text-slate-600 line-through'
+                              : 'text-slate-300'
+                      }`}
+                    >
+                      {td.status === 'completed' ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-px" />
+                      ) : td.status === 'in_progress' ? (
+                        <Loader2
+                          className={`w-3.5 h-3.5 text-amber-400 shrink-0 mt-px ${sending ? 'animate-spin' : ''}`}
+                        />
+                      ) : (
+                        <Circle className="w-3.5 h-3.5 text-slate-500 shrink-0 mt-px" />
+                      )}
+                      {td.content}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
             <div className="border-t border-slate-800 p-3 space-y-2">
               <div className="flex items-center gap-2 text-xs text-slate-400 flex-wrap">
                 <span className="text-slate-500">{t('Modelo', 'Modelo', 'Model')}</span>
@@ -1224,21 +1382,62 @@ export default function AnvilProjectPage() {
                   )}
                 </span>
               </div>
-              <div className="flex gap-2">
+              <div className="flex gap-2 relative">
+              {mention && mention.items.length > 0 && (
+                <div className="absolute bottom-full left-0 mb-1 w-full max-w-xl max-h-56 overflow-y-auto rounded-xl border border-slate-700 bg-slate-900 shadow-xl z-10">
+                  {mention.items.map((f, i) => (
+                    <button
+                      key={f}
+                      type="button"
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        pickMention(f);
+                      }}
+                      className={`block w-full text-left px-3 py-1.5 text-xs font-mono truncate ${
+                        i === mention.index ? 'bg-amber-500/15 text-amber-200' : 'text-slate-300 hover:bg-slate-800'
+                      }`}
+                    >
+                      {f}
+                    </button>
+                  ))}
+                </div>
+              )}
               <textarea
+                ref={inputRef}
                 value={input}
-                onChange={(e) => setInput(e.target.value)}
+                onChange={(e) => {
+                  setInput(e.target.value);
+                  updateMention(e.target.value, e.target.selectionStart ?? e.target.value.length);
+                }}
                 onKeyDown={(e) => {
+                  if (mention && mention.items.length > 0) {
+                    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                      e.preventDefault();
+                      const n = mention.items.length;
+                      setMention({ ...mention, index: (mention.index + (e.key === 'ArrowDown' ? 1 : n - 1)) % n });
+                      return;
+                    }
+                    if (e.key === 'Enter' || e.key === 'Tab') {
+                      e.preventDefault();
+                      pickMention(mention.items[mention.index]);
+                      return;
+                    }
+                    if (e.key === 'Escape') {
+                      setMention(null);
+                      return;
+                    }
+                  }
                   if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault();
                     sendMessage();
                   }
                 }}
+                onBlur={() => setTimeout(() => setMention(null), 150)}
                 rows={2}
                 placeholder={t(
-                  'Pide un plan, código, o deploy preview…',
-                  'Pede um plano, código, ou deploy preview…',
-                  'Ask for a plan, code, or preview deploy…',
+                  'Pide un cambio… (@ruta para adjuntar un archivo)',
+                  'Pede uma mudança… (@caminho para anexar um ficheiro)',
+                  'Ask for a change… (@path to attach a file)',
                 )}
                 className="flex-1 px-3 py-2 bg-slate-800 border border-slate-700 rounded-xl text-sm text-white resize-none"
               />
@@ -1363,43 +1562,21 @@ export default function AnvilProjectPage() {
                 </pre>
               )}
               {isOwner && (
-                <div className="space-y-2">
-                  <p className="text-[10px] uppercase text-slate-500">Terminal (owners)</p>
-                  {termLog.length > 0 && (
-                    <div className="bg-slate-950 border border-slate-800 rounded-xl p-3 max-h-[45vh] overflow-auto space-y-3">
-                      {termLog.map((e, i) => (
-                        <div key={i} className="text-xs font-mono">
-                          <div className="text-amber-300">$ {e.cmd}</div>
-                          <pre className="whitespace-pre-wrap text-slate-300">{e.output}</pre>
-                          <div className={e.exitCode === 0 ? 'text-emerald-500' : 'text-red-400'}>
-                            exit {e.exitCode}
-                            {e.timedOut ? ' (timeout)' : ''}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                  <div className="flex gap-2">
-                    <input
-                      value={termCmd}
-                      onChange={(e) => setTermCmd(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') runTerminal();
-                      }}
-                      placeholder="git status · git log --oneline -5 · cd apps/web && npx tsc --noEmit"
-                      disabled={wsBusy === 'exec'}
-                      className="flex-1 px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-sm text-slate-100 font-mono"
-                    />
-                    <button
-                      type="button"
-                      onClick={runTerminal}
-                      disabled={wsBusy === 'exec' || !termCmd.trim()}
-                      className="px-3 py-2 bg-slate-700 text-white rounded-lg text-sm hover:bg-slate-600 disabled:opacity-50"
-                    >
-                      {wsBusy === 'exec' ? <Loader2 className="w-4 h-4 animate-spin" /> : 'Run'}
-                    </button>
-                  </div>
-                </div>
+                <AnvilTerminal
+                  sessionId={sessionId}
+                  labels={{
+                    title: 'Terminal (owners)',
+                    connecting: t('Conectando…', 'A ligar…', 'Connecting…'),
+                    closed: t('Terminal cerrado.', 'Terminal fechado.', 'Terminal closed.'),
+                    reconnect: t('Reconectar', 'Religar', 'Reconnect'),
+                    restart: t('Reiniciar', 'Reiniciar', 'Restart'),
+                    hint: t(
+                      'Shell persistente en el workspace de esta sesión (cwd confinado; se cierra tras 20 min inactivo).',
+                      'Shell persistente no workspace desta sessão (cwd confinado; fecha após 20 min inativo).',
+                      'Persistent shell in this session workspace (confined cwd; closes after 20 min idle).',
+                    ),
+                  }}
+                />
               )}
             </>
           )}

@@ -1,7 +1,7 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/prisma';
 import {
-  llmGenerateToolTurn,
+  llmStreamToolTurn,
   type LlmAnthropicTurnMessage,
   hasLlmApiKey,
 } from '@/lib/llm-client';
@@ -12,7 +12,11 @@ import {
   ANVIL_AGENT_TOOLS,
   ANVIL_PREVIEW_TOOLS,
   ANVIL_RUNNER_TOOLS,
+  ANVIL_TODO_TOOL,
   ANVIL_WRITE_TOOL_NAMES,
+  normalizeTodos,
+  scopeToolsForRole,
+  type AnvilTodo,
 } from './tool-definitions';
 import { executeAnvilTool } from './execute-tool';
 import { pickAnvilModelForTurn } from './auto-model';
@@ -21,6 +25,13 @@ import { workspaceAction, type RunnerWorkspaceStatus } from '../runner/client';
 import { isPreviewEnabled } from '../preview-live/client';
 import { buildHistoryMessages, compactOldToolResults } from './messages';
 import { beginAgentTurn, endAgentTurn } from './abort-registry';
+import {
+  MAX_MENTIONED_FILES,
+  MENTION_MAX_LINES,
+  buildMentionContext,
+  extractMentions,
+  type MentionedFile,
+} from './mentions';
 
 const MAX_TOOL_ITERATIONS_FILES = 12;
 const MAX_TOOL_ITERATIONS_RUNNER = 36;
@@ -29,9 +40,12 @@ const MAX_TOOL_RESULT_CHARS = 30_000;
 export type AnvilLoopEvent =
   | { type: 'workspace'; status: RunnerWorkspaceStatus }
   | { type: 'model'; iteration: number; model: string; tier: string; reason: string }
-  | { type: 'assistant_text'; text: string }
+  | { type: 'text_delta'; iteration: number; text: string }
+  | { type: 'assistant_text'; iteration: number; text: string }
   | { type: 'tool_call'; name: string; id: string; input: Record<string, unknown> }
   | { type: 'tool_result'; name: string; id: string; output: string }
+  | { type: 'todos'; todos: AnvilTodo[] }
+  | { type: 'checkpoint'; messageId: string; checkpoint: string }
   | { type: 'stopped' }
   | { type: 'done'; messageId: string };
 
@@ -40,8 +54,11 @@ export async function runAnvilAgentLoop(opts: {
   userMessage: string;
   userId: string;
   modelSelection?: string;
+  /** Convidados (não owners): sem run_command. Default true (compat). */
+  isOwner?: boolean;
   onEvent?: (ev: AnvilLoopEvent) => void;
 }) {
+  const isOwner = opts.isOwner !== false;
   const session = await prisma.labAnvilSession.findUnique({
     where: { id: opts.sessionId },
     include: {
@@ -61,7 +78,7 @@ export async function runAnvilAgentLoop(opts: {
 
   const policy = checkProjectPolicy(project, opts.userMessage);
 
-  await prisma.labAnvilMessage.create({
+  const userRow = await prisma.labAnvilMessage.create({
     data: { sessionId: session.id, role: 'user', content: opts.userMessage },
   });
 
@@ -104,22 +121,40 @@ export async function runAnvilAgentLoop(opts: {
   const abort = beginAgentTurn(session.id);
 
   try {
+    let userContentForModel = opts.userMessage;
     if (runner) {
       workspace = await ensureSessionWorkspace(session.id, project);
       opts.onEvent?.({ type: 'workspace', status: workspace });
+      // Checkpoint antes do turno: «Desfazer» repõe o workspace a este estado.
+      try {
+        const cp = await workspaceAction<{ checkpoint: string }>(session.id, 'checkpoint', {
+          label: opts.userMessage.slice(0, 120),
+        });
+        await prisma.labAnvilMessage.update({
+          where: { id: userRow.id },
+          data: { metaJson: { checkpoint: cp.checkpoint } as Prisma.InputJsonValue },
+        });
+        opts.onEvent?.({ type: 'checkpoint', messageId: userRow.id, checkpoint: cp.checkpoint });
+      } catch {
+        /* checkpoint é best-effort (runner antigo) */
+      }
+      userContentForModel += buildMentionContext(await readMentionedFiles(session.id, opts.userMessage));
     }
 
     const preview = runner && isPreviewEnabled();
     const system = runner
-      ? buildAnvilRunnerSystemPrompt(project, project.agent?.systemPromptExtra, workspace, { preview })
+      ? buildAnvilRunnerSystemPrompt(project, project.agent?.systemPromptExtra, workspace, { preview, isOwner })
       : buildAnvilToolSystemPrompt(project, project.agent?.systemPromptExtra);
-    const tools = runner
-      ? [...ANVIL_RUNNER_TOOLS, ...(preview ? ANVIL_PREVIEW_TOOLS : [])]
-      : ANVIL_AGENT_TOOLS;
+    const tools = scopeToolsForRole(
+      runner
+        ? [...ANVIL_RUNNER_TOOLS, ...(preview ? ANVIL_PREVIEW_TOOLS : []), ANVIL_TODO_TOOL]
+        : [...ANVIL_AGENT_TOOLS, ANVIL_TODO_TOOL],
+      isOwner,
+    );
     const maxIterations = runner ? MAX_TOOL_ITERATIONS_RUNNER : MAX_TOOL_ITERATIONS_FILES;
     const anthropicMessages: LlmAnthropicTurnMessage[] = buildHistoryMessages(
       session.messages,
-      opts.userMessage,
+      userContentForModel,
     );
 
     const toolCtx = {
@@ -129,6 +164,7 @@ export async function runAnvilAgentLoop(opts: {
       repoPath: project.repoPath,
       sessionId: session.id,
       runner,
+      signal: abort.signal,
     };
 
     const toolLog: Array<{ name: string; id: string; input: unknown; outputPreview: string }> = [];
@@ -170,9 +206,10 @@ export async function runAnvilAgentLoop(opts: {
       });
 
       compactOldToolResults(anthropicMessages);
-      let turn: Awaited<ReturnType<typeof llmGenerateToolTurn>>;
+      let turn: Awaited<ReturnType<typeof llmStreamToolTurn>>;
+      let streamed = '';
       try {
-        turn = await llmGenerateToolTurn({
+        turn = await llmStreamToolTurn({
           systemInstruction: system,
           messages: anthropicMessages,
           tools,
@@ -181,10 +218,15 @@ export async function runAnvilAgentLoop(opts: {
           model: picked.model,
           timeoutMs: 240_000,
           signal: abort.signal,
+          onTextDelta: (text) => {
+            streamed += text;
+            opts.onEvent?.({ type: 'text_delta', iteration: iter, text });
+          },
         });
       } catch (e) {
         if (abort.signal.aborted) {
           stopped = true;
+          if (streamed.trim()) finalText += (finalText ? '\n\n' : '') + streamed.trim();
           break;
         }
         throw e;
@@ -202,7 +244,7 @@ export async function runAnvilAgentLoop(opts: {
 
       if (turn.text.trim()) {
         finalText += (finalText ? '\n\n' : '') + turn.text.trim();
-        opts.onEvent?.({ type: 'assistant_text', text: turn.text });
+        opts.onEvent?.({ type: 'assistant_text', iteration: iter, text: turn.text });
       }
 
       if (turn.toolUses.length === 0 || turn.stopReason !== 'tool_use') {
@@ -221,6 +263,8 @@ export async function runAnvilAgentLoop(opts: {
         opts.onEvent?.({ type: 'tool_call', name: tu.name, id: tu.id, input: tu.input });
         const output = await executeAnvilTool(toolCtx, tu.name, tu.input);
         opts.onEvent?.({ type: 'tool_result', name: tu.name, id: tu.id, output: output.slice(0, 6000) });
+        const todos = tu.name === 'todo_write' ? normalizeTodos(tu.input) : null;
+        if (todos) opts.onEvent?.({ type: 'todos', todos });
         const isError = /^\{"error":/.test(output);
         toolResultBlocks.push({
           type: 'tool_result',
@@ -245,8 +289,9 @@ export async function runAnvilAgentLoop(opts: {
             metaJson: {
               toolName: tu.name,
               toolUseId: tu.id,
-              toolInput: compactToolInput(tu.input),
+              toolInput: todos ? {} : compactToolInput(tu.input),
               isError,
+              ...(todos ? { todos } : {}),
             } as Prisma.InputJsonValue,
           },
         });
@@ -355,6 +400,26 @@ export async function runAnvilAgentLoop(opts: {
   } finally {
     endAgentTurn(session.id, abort);
   }
+}
+
+/** Lê os ficheiros @mencionados no workspace (até 4 × 400 linhas) para anexar ao pedido. */
+async function readMentionedFiles(sessionId: string, text: string): Promise<MentionedFile[]> {
+  const paths = extractMentions(text).slice(0, MAX_MENTIONED_FILES);
+  return Promise.all(
+    paths.map(async (p) => {
+      try {
+        const r = await workspaceAction<{ path: string; totalLines: number; content: string }>(
+          sessionId,
+          'read',
+          { path: p, limit: MENTION_MAX_LINES },
+          20_000,
+        );
+        return { path: r.path, content: r.content, totalLines: r.totalLines };
+      } catch (e) {
+        return { path: p, error: e instanceof Error ? e.message.slice(0, 200) : 'unreadable' };
+      }
+    }),
+  );
 }
 
 /** Guarda input das tools sem conteúdos enormes (write_file content). */

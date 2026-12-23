@@ -38,6 +38,7 @@ export async function POST(req: Request, ctx: Ctx) {
       userMessage: content,
       userId: access.userId,
       modelSelection,
+      isOwner: access.isOwner,
     });
     return NextResponse.json(result);
   } catch (e: unknown) {

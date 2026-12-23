@@ -7,6 +7,7 @@ export async function runAnvilAgentTurn(opts: {
   userId: string;
   /** `auto` ou id Anthropic (ex. claude-sonnet-4-6) */
   modelSelection?: string;
+  isOwner?: boolean;
 }) {
   return runAnvilAgentLoop(opts);
 }

@@ -1,7 +1,7 @@
 # ETHOLYS Lab — ANVIL (agente de engenharia interno)
 
-**Status:** F0–F4 feito · **F5 MVP** (motor agente com tools, test verify, publish gates) · **F5c live preview** · ponte MUSE → ANVIL  
-**Versão:** 0.5  
+**Status:** F0–F4 feito · **F5 MVP** (motor agente com tools, test verify, publish gates) · **F5c live preview** · **F5d streaming, stop, terminal, checkpoints** · ponte MUSE → ANVIL  
+**Versão:** 0.6  
 **Data:** 2026-12-23  
 **Público:** admin Etholys / agentes de IA  
 
@@ -204,6 +204,22 @@ docker cp Caddyfile etholys-caddy-prod:/config/Caddyfile.next && docker exec eth
 ```
 
 Desligar: `ANVIL_PREVIEW_ENABLED=0` no web + `docker stop etholys-anvil-preview etholys-anvil-preview-db`.
+
+Login no iframe: o preview é cross-site (embutido em app.etholys.com), por isso cookies de terceiros podem estar bloqueados. O proxy reescreve `Set-Cookie` da app para `Secure; SameSite=None; Partitioned` (CHIPS), reescreve redirects `localhost:3101` para a origem pública, e o `/__anvil_gate` já entrega o cookie de sessão NextAuth do utilizador demo (JWT assinado com o `NEXTAUTH_SECRET` do preview) → o iframe abre logado. `preview_fetch` também pede logado por defeito (`anonymous: true` para testar como visitante). Ruído offline (Google Fonts, Browserslist, stack frames) é filtrado dos erros. A UI repete automaticamente o arranque enquanto as dependências instalam (202 `depsPending`).
+
+### F5d — Paridade Claude Code / Cursor (v0.6)
+
+| Funcionalidade | Detalhe |
+|------|---------|
+| Streaming | `llmStreamToolTurn` (`lib/llm-client.ts` + `lib/llm-anthropic-stream.ts`): Messages API `stream: true`; eventos SSE `text_delta` (token a token) e `assistant_text` (final da iteração). Fallback de modelo só se nada foi emitido |
+| Stop imediato | `POST /sessions/[id]/stop` aborta o fetch ao LLM **e** chama `cancel` no runner (mata o processo do `run_command`/verify em curso). Texto parcial fica guardado. GET da sessão expõe `running` → banner "turno interrompido" se o web reiniciou a meio |
+| Respostas longas | Verify, publish, exec e preview start usam `longJsonResponse` (SSE com ping a cada 10 s + evento `result`) quando o cliente pede `Accept: text/event-stream` (`postLongJson`) — evita o 524 do Cloudflare (~100 s sem bytes) |
+| Terminal interativo | Só owners. Separador Workspace → xterm.js. Runner: PTY persistente por workspace (`script` + `bash --login -i`, utilizador `runner`, cwd do workspace), máx. 3 abertos, buffer 256 KB (replay ao religar), input ≤ 64 KB por pedido, fecha após 20 min sem cliente ou 4 h. API: `POST /sessions/[id]/terminal` (`open | input | resize | close`) + `GET ?termId=` (SSE) |
+| Plano (todos) | Tool `todo_write` → painel "Plano" acima do input; persistido no metaJson da mensagem de tool |
+| Checkpoint / undo | Antes de cada turno o runner grava `git commit-tree` do estado (`refs/anvil/checkpoints/<ws>/…`, mantém 60). Botão ↶ na mensagem do utilizador → `restore` (cria antes um checkpoint "before restore"; 409 se houver turno a correr) |
+| @menções | `@caminho/ficheiro` no input: autocomplete (`workspace` action `files`), até 4 ficheiros anexados ao pedido ao modelo (≤ 400 linhas cada; não vai para o histórico) |
+| Âmbito por papel | Não-owners não recebem `run_command` (nem publish); prompt avisa o modelo |
+| Verify | Coalescido por workspace; `tsc` corre sem lock (status/preview não bloqueiam); se a árvore mudar durante o verify, resultado `ok: false` |
 
 ### Ponte MUSE
 

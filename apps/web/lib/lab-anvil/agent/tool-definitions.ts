@@ -260,17 +260,68 @@ export const ANVIL_PREVIEW_TOOLS: LlmClientToolDefinition[] = [
   {
     name: 'preview_fetch',
     description:
-      'GET a path from the running preview (server-side, no login cookie) and return HTTP status, redirect location, a text snippet of the page and new server log lines (compile errors). Use to check that pages/API routes you changed compile and respond. Protected pages redirect to /login.',
+      'GET a path from the running preview (server-side) and return HTTP status, redirect location, a text snippet of the page and new server log lines (compile errors). Logged in as the preview demo admin by default (system admin of the demo company), so protected pages and APIs render; set anonymous=true to test the logged-out behaviour. Use to check that pages/API routes you changed compile and respond.',
     input_schema: {
       type: 'object',
       properties: {
         path: { type: 'string', description: 'Path starting with /, e.g. /lab/anvil or /api/forge/health' },
+        anonymous: { type: 'boolean', description: 'Fetch without the demo login (default false).' },
       },
       required: ['path'],
       additionalProperties: false,
     },
   },
 ];
+
+/** Plano visível ao utilizador (painel «Plano» no chat), estilo TodoWrite do Claude Code. */
+export const ANVIL_TODO_TOOL: LlmClientToolDefinition = {
+  name: 'todo_write',
+  description:
+    'Create or update the task plan shown to the user. Use it for multi-step work (3+ steps): write the full list each time, keep exactly one item in_progress while working, mark items completed as soon as they are done. Skip it for trivial one-step requests.',
+  input_schema: {
+    type: 'object',
+    properties: {
+      todos: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            content: { type: 'string', description: 'Short imperative description.' },
+            status: { type: 'string', enum: ['pending', 'in_progress', 'completed', 'cancelled'] },
+          },
+          required: ['content', 'status'],
+          additionalProperties: false,
+        },
+      },
+    },
+    required: ['todos'],
+    additionalProperties: false,
+  },
+};
+
+export type AnvilTodo = { content: string; status: 'pending' | 'in_progress' | 'completed' | 'cancelled' };
+
+const TODO_STATUSES = new Set(['pending', 'in_progress', 'completed', 'cancelled']);
+
+export function normalizeTodos(input: unknown): AnvilTodo[] {
+  const raw = (input as { todos?: unknown })?.todos;
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .slice(0, 30)
+    .map((t) => {
+      const o = (t || {}) as Record<string, unknown>;
+      const status = TODO_STATUSES.has(String(o.status)) ? (String(o.status) as AnvilTodo['status']) : 'pending';
+      return { content: String(o.content || '').trim().slice(0, 300), status };
+    })
+    .filter((t) => t.content);
+}
+
+/** Convidados (não owners) não correm comandos arbitrários; publicar já é só owners na API. */
+export const ANVIL_OWNER_ONLY_TOOL_NAMES = new Set(['run_command']);
+
+export function scopeToolsForRole(tools: LlmClientToolDefinition[], isOwner: boolean): LlmClientToolDefinition[] {
+  return isOwner ? tools : tools.filter((t) => !ANVIL_OWNER_ONLY_TOOL_NAMES.has(t.name));
+}
 
 export const ANVIL_WRITE_TOOL_NAMES = new Set(['write_file', 'edit_file', 'delete_file']);
 export const ANVIL_READ_ONLY_TOOL_NAMES = new Set([

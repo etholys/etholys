@@ -16,6 +16,8 @@ export type VerifyOutcome = {
   workflowUrl?: string;
   /** Workspace runner: deps ainda a instalar — repetir. */
   pending?: boolean;
+  /** Parado pelo utilizador (não persistido). */
+  cancelled?: boolean;
   sessionId?: string;
   /** git write-tree do workspace verificado (publish exige o mesmo tree). */
   tree?: string;
@@ -172,8 +174,12 @@ async function persistVerify(projectId: string, outcome: VerifyOutcome) {
 export async function runWorkspaceVerify(opts: {
   projectId: string;
   sessionId: string;
+  signal?: AbortSignal;
 }): Promise<VerifyOutcome> {
-  const r = await workspaceAction<RunnerVerifyResult>(opts.sessionId, 'verify', {}, 960_000);
+  const r = await workspaceAction<RunnerVerifyResult>(opts.sessionId, 'verify', {}, 960_000, opts.signal);
+  if (r.cancelled) {
+    return { ok: false, mode: 'workspace', scope: 'typecheck', log: r.log, sessionId: opts.sessionId, cancelled: true };
+  }
   const outcome: VerifyOutcome = {
     ok: r.ok,
     mode: 'workspace',

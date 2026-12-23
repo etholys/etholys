@@ -8,11 +8,21 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { isValidWorkspaceId, capOutput } from './lib/paths.mjs';
 import { lockKey, schemaSha } from './lib/deps.mjs';
-import { parseCookies, safeNextPath, signGateToken, stripCookie, verifyGateToken } from './lib/gate.mjs';
+import {
+  isPreviewNoise,
+  parseCookies,
+  rewriteLocation,
+  rewriteSetCookie,
+  safeNextPath,
+  signGateToken,
+  stripCookie,
+  verifyGateToken,
+} from './lib/gate.mjs';
 
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 const CONTROL_PORT = Number(process.env.ANVIL_PREVIEW_CONTROL_PORT || 8792);
 const PROXY_PORT = Number(process.env.ANVIL_PREVIEW_PROXY_PORT || 3100);
 const APP_PORT = 3101;
@@ -69,7 +79,29 @@ const state = {
   error: null,
   child: null,
   log: [],
+  app: null, // apps/web dir of the running workspace
+  loginUserId: null, // seeded preview user (auto-login)
 };
+
+const PUBLIC_HTTPS = PUBLIC_ORIGIN.startsWith('https://');
+const SESSION_COOKIE = `${PUBLIC_HTTPS ? '__Secure-' : ''}next-auth.session-token`;
+
+/** NextAuth session JWT for the seeded preview user, encoded with the workspace's own next-auth. */
+async function mintPreviewSession() {
+  if (!state.app || !state.loginUserId) return null;
+  try {
+    const req = createRequire(path.join(state.app, 'package.json'));
+    const { encode } = req('next-auth/jwt');
+    return await encode({
+      secret: NEXTAUTH_SECRET,
+      maxAge: COOKIE_TTL_SEC,
+      token: { sub: state.loginUserId, id: state.loginUserId, email: LOGIN_EMAIL, name: 'ANVIL Preview', role: 'ADMIN', locale: 'pt' },
+    });
+  } catch (e) {
+    log(`auto-login unavailable: ${e?.message || e}`);
+    return null;
+  }
+}
 
 function log(line) {
   const ts = new Date().toISOString().slice(11, 19);
@@ -146,7 +178,7 @@ function containerMemMb() {
 }
 
 function statusView() {
-  const errors = state.log.filter((l) => /error|failed|⨯|unhandled|cannot find/i.test(l)).slice(-25);
+  const errors = state.log.filter((l) => /error|failed|⨯|unhandled|cannot find/i.test(l) && !isPreviewNoise(l)).slice(-25);
   return {
     phase: state.phase,
     workspaceId: state.workspaceId,
@@ -268,6 +300,8 @@ async function startPreview(id, opts = {}) {
   state.stopReason = null;
   state.error = null;
   state.log = [];
+  state.app = app;
+  state.loginUserId = null;
   log(`preview ${id} (${meta.branch}) — preparing`);
 
   (async () => {
@@ -304,6 +338,7 @@ async function startPreview(id, opts = {}) {
         timeoutMs: 120_000,
       });
       log(s.out.slice(-800));
+      state.loginUserId = (s.out.match(/ANVIL_PREVIEW_USER_ID=(\S+)/) || [])[1] || null;
       if (s.code !== 0) log('seed failed (preview continues without demo login)');
     }
     if (gen !== state.generation) return;
@@ -357,10 +392,12 @@ async function startPreview(id, opts = {}) {
   return statusView();
 }
 
-function localFetch(p, timeoutMs = 120_000) {
+function localFetch(p, timeoutMs = 120_000, cookie = '') {
   return new Promise((resolve, reject) => {
+    const headers = { host: new URL(PUBLIC_ORIGIN).host, 'x-forwarded-proto': PUBLIC_HTTPS ? 'https' : 'http' };
+    if (cookie) headers.cookie = cookie;
     const req = http.request(
-      { host: '127.0.0.1', port: APP_PORT, method: 'GET', path: p, headers: { host: new URL(PUBLIC_ORIGIN).host, 'x-forwarded-proto': 'https' } },
+      { host: '127.0.0.1', port: APP_PORT, method: 'GET', path: p, headers },
       (res) => {
         const chunks = [];
         let size = 0;
@@ -395,13 +432,15 @@ async function fetchTool(body) {
   const p = safeNextPath(body.path || '/');
   state.lastActivityAt = Date.now();
   const before = state.log.length;
-  const r = await localFetch(p, Math.min(300_000, Number(body.timeoutMs) || 180_000));
+  const session = body.anonymous === true ? null : await mintPreviewSession();
+  const r = await localFetch(p, Math.min(300_000, Number(body.timeoutMs) || 180_000), session ? `${SESSION_COOKIE}=${session}` : '');
   const ct = String(r.headers['content-type'] || '');
   const text = /html/.test(ct) ? htmlToText(r.body) : r.body;
   return {
     path: p,
     status: r.status,
-    location: r.headers.location || null,
+    loggedIn: !!session,
+    location: rewriteLocation(r.headers.location, PUBLIC_ORIGIN, APP_PORT) || null,
     contentType: ct,
     bytes: r.bytes,
     snippet: capOutput(text, 4000).text,
@@ -497,22 +536,29 @@ function isHttps(req) {
   return String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https';
 }
 
-function withPreviewHeaders(headers) {
+function withPreviewHeaders(headers, https) {
   const h = { ...headers, 'x-robots-tag': 'noindex' };
   if (FRAME_ANCESTORS && !h['content-security-policy']) h['content-security-policy'] = `frame-ancestors 'self' ${FRAME_ANCESTORS}`;
   delete h['x-frame-options'];
+  if (h.location) h.location = rewriteLocation(h.location, PUBLIC_ORIGIN, APP_PORT);
+  if (h['set-cookie']) h['set-cookie'] = [].concat(h['set-cookie']).map((c) => rewriteSetCookie(c, https));
   return h;
 }
 
-const proxy = http.createServer((req, res) => {
+const proxy = http.createServer(async (req, res) => {
   const url = new URL(req.url || '/', 'http://preview');
   if (url.pathname === '/__anvil_gate') {
     const p = verifyGateToken(SECRET, url.searchParams.get('t'), 'h');
     if (!p) return page(res, 401, 'link expired', 'Open the preview again from ANVIL (Lab → ANVIL → Preview).');
+    const https = isHttps(req);
     const cookieTok = signGateToken(SECRET, { u: p.u, s: p.s, k: 'c', exp: Math.floor(Date.now() / 1000) + COOKIE_TTL_SEC });
-    const attrs = isHttps(req) ? 'Secure; SameSite=None; Partitioned' : 'SameSite=Lax';
+    const attrs = https ? 'Secure; SameSite=None; Partitioned' : 'SameSite=Lax';
+    const cookies = [`${COOKIE}=${cookieTok}; Path=/; HttpOnly; ${attrs}; Max-Age=${COOKIE_TTL_SEC}`];
+    // Auto-login as the seeded demo user: no login form inside the (third-party) iframe.
+    const session = p.s === state.workspaceId && state.phase === 'running' ? await mintPreviewSession() : null;
+    if (session) cookies.push(`${SESSION_COOKIE}=${session}; Path=/; HttpOnly; ${attrs}; Max-Age=${COOKIE_TTL_SEC}`);
     res.writeHead(302, {
-      'Set-Cookie': `${COOKIE}=${cookieTok}; Path=/; HttpOnly; ${attrs}; Max-Age=${COOKIE_TTL_SEC}`,
+      'Set-Cookie': cookies,
       Location: safeNextPath(url.searchParams.get('next')),
       'Cache-Control': 'no-store',
     });
@@ -536,7 +582,7 @@ const proxy = http.createServer((req, res) => {
   const headers = { ...req.headers, cookie: stripCookie(req.headers.cookie, COOKIE) };
   if (!headers.cookie) delete headers.cookie;
   const up = http.request({ host: '127.0.0.1', port: APP_PORT, method: req.method, path: req.url, headers }, (ur) => {
-    res.writeHead(ur.statusCode || 502, withPreviewHeaders(ur.headers));
+    res.writeHead(ur.statusCode || 502, withPreviewHeaders(ur.headers, isHttps(req)));
     ur.pipe(res);
   });
   up.on('error', () => {
