@@ -12,6 +12,7 @@ import {
   type AnthropicUsage,
 } from '../../lib/lab-athena/parse';
 import { usageFromAnthropicResponse, usageFromGeminiMetadata } from '../../lib/llm-usage';
+import { buildUsageReport, type UsageRow } from '../../lib/lab-athena/usage-report';
 
 test('defaults to Sonnet 5.5 at medium effort', () => {
   const choice = resolveModelChoice(undefined, undefined);
@@ -145,6 +146,46 @@ test('history over the total budget drops the oldest exchanges and still starts 
   assert.ok(total <= TURN_LIMITS.anthropic.totalChars);
   assert.equal(turns[0].role, 'user');
   assert.equal(turns[turns.length - 1].content.endsWith('última'), true);
+});
+
+test('usage report sums by model, day and person, and compares with Sonnet', () => {
+  const now = new Date('2026-12-23T15:00:00Z');
+  const row = (over: Partial<UsageRow>): UsageRow => ({
+    createdAt: now,
+    modelId: 'claude-haiku-5-5',
+    inputTokens: 1000,
+    outputTokens: 500,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    webSearches: 0,
+    costUsd: 0.0035,
+    ownerId: 'u1',
+    auto: true,
+    ...over,
+  });
+  const report = buildUsageReport(
+    [
+      row({}),
+      row({ modelId: 'claude-opus-5-5', costUsd: 0.2, ownerId: 'u2', auto: false, cacheReadTokens: 3000 }),
+      row({ createdAt: new Date('2026-12-21T10:00:00Z') }),
+      row({ createdAt: new Date('2026-11-01T10:00:00Z') }),
+      row({ costUsd: null }),
+    ],
+    7,
+    now,
+  );
+  assert.equal(report.totals.replies, 4);
+  assert.equal(report.totals.autoReplies, 3);
+  assert.equal(report.byModel[0].modelId, 'claude-opus-5-5');
+  assert.equal(report.byModel[1].replies, 3);
+  assert.equal(report.byDay.length, 7);
+  assert.equal(report.byDay[6].day, '2026-12-23');
+  assert.equal(report.byDay[6].replies, 2);
+  assert.equal(report.byDay[4].replies, 1);
+  assert.equal(report.byOwner[0].ownerId, 'u2');
+  assert.equal(report.totals.cacheShare, 3000 / 7000);
+  // Haiku sai mais barato que Sonnet; Opus mais caro. Poupança = baseline − real.
+  assert.equal(report.totals.savedUsd, Math.round((report.totals.baselineCostUsd - report.totals.costUsd) * 1e6) / 1e6);
 });
 
 test('titles stay on one short line', () => {

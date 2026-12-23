@@ -16,7 +16,8 @@ import {
 import { useSession } from 'next-auth/react';
 import Link from 'next/link';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { ArrowUp, FolderClosed, Globe, Plus, Search, Square, Trash2 } from 'lucide-react';
+import { ArrowUp, BarChart3, FolderClosed, Globe, Plus, Search, Square, Trash2 } from 'lucide-react';
+import { AthenaUsage } from '@/components/lab/AthenaUsage';
 
 type Locale = 'pt' | 'es' | 'en';
 
@@ -70,6 +71,7 @@ const COPY: Record<Locale, Record<string, string>> = {
     new: 'Criar',
     search: 'Procurar',
     projects: 'Projetos',
+    usage: 'Uso',
     chats: 'Conversas',
     placeholder: 'Escreva uma mensagem…',
     greeting: 'Como posso ajudar?',
@@ -101,6 +103,7 @@ const COPY: Record<Locale, Record<string, string>> = {
     new: 'Crear',
     search: 'Buscar',
     projects: 'Proyectos',
+    usage: 'Uso',
     chats: 'Conversaciones',
     placeholder: 'Escribe un mensaje…',
     greeting: '¿En qué puedo ayudar?',
@@ -132,6 +135,7 @@ const COPY: Record<Locale, Record<string, string>> = {
     new: 'New',
     search: 'Search',
     projects: 'Projects',
+    usage: 'Usage',
     chats: 'Chats',
     placeholder: 'Write a message…',
     greeting: 'How can I help?',
@@ -203,7 +207,7 @@ export default function AthenaApp() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Msg[]>([]);
-  const [view, setView] = useState<'chat' | 'projects'>('chat');
+  const [view, setView] = useState<'chat' | 'projects' | 'usage'>('chat');
   const [projectId, setProjectId] = useState<string | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [search, setSearch] = useState('');
@@ -509,6 +513,15 @@ export default function AthenaApp() {
             }}
           />
           <SideButton icon={<FolderClosed className="h-4 w-4" />} label={t.projects} onClick={() => setView('projects')} active={view === 'projects'} />
+          <SideButton
+            icon={<BarChart3 className="h-4 w-4" />}
+            label={t.usage}
+            onClick={() => {
+              setView('usage');
+              setSidebar(false);
+            }}
+            active={view === 'usage'}
+          />
         </nav>
         {searchOpen && (
           <div className="px-3 pt-2">
@@ -576,11 +589,13 @@ export default function AthenaApp() {
               </button>
             )
           ) : (
-            <span className="text-sm text-[#8d887e]">{view === 'projects' ? t.projects : 'Athena'}</span>
+            <span className="text-sm text-[#8d887e]">{view === 'projects' ? t.projects : view === 'usage' ? t.usage : 'Athena'}</span>
           )}
         </header>
 
-        {view === 'projects' ? (
+        {view === 'usage' ? (
+          <AthenaUsage locale={locale} />
+        ) : view === 'projects' ? (
           <div className="mx-auto w-full max-w-2xl flex-1 overflow-y-auto px-4 py-6">
             <h1 className="text-2xl font-semibold">{t.projects}</h1>
             <p className="mt-1 text-sm text-[#b7b2a8]">{t.projectHint}</p>

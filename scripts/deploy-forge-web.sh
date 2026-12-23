@@ -40,7 +40,7 @@ health_ok() {
 for i in $(seq 1 48); do
   if health_ok; then
     echo "OK health"
-    curl -s -m 5 -o /dev/null -w "public /expedicion: checking via container\n" || true
+    echo "public /expedicion: checking via container"
     docker exec etholys-web-prod wget -qO- http://127.0.0.1:3000/expedicion/entrar 2>/dev/null | head -c 80 || true
     echo ""
     exit 0
