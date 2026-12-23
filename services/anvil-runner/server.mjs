@@ -27,7 +27,7 @@ import {
   writeTerminal,
 } from './lib/terminal.mjs';
 
-const VERSION = '1.2.0';
+const VERSION = '1.2.1';
 const PORT = Number(process.env.PORT || 8790);
 const DATA = process.env.ANVIL_RUNNER_DATA || '/data';
 const REPOS = path.join(DATA, 'repos');
@@ -978,9 +978,26 @@ function authOk(req) {
 }
 
 function send(res, status, body) {
+  if (res.anvilKeepalive) {
+    clearInterval(res.anvilKeepalive);
+    res.end(JSON.stringify({ __anvil: 1, status, body }));
+    return;
+  }
   const s = JSON.stringify(body);
   res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(s) });
   res.end(s);
+}
+
+/**
+ * Node's fetch (undici) drops responses whose headers take > 300 s (first verify on a fresh
+ * workspace can). Opt-in: headers now, a space every 20 s (valid leading JSON whitespace),
+ * real status inside an envelope.
+ */
+function startKeepalive(req, res) {
+  if (req.headers['x-anvil-keepalive'] !== '1') return;
+  res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+  res.anvilKeepalive = setInterval(() => res.write(' '), 20_000);
+  res.on('close', () => clearInterval(res.anvilKeepalive));
 }
 
 async function readBody(req) {
@@ -1004,6 +1021,7 @@ const server = http.createServer(async (req, res) => {
     if (!authOk(req)) return send(res, 401, { error: 'unauthorized' });
     if (req.method !== 'POST') return send(res, 405, { error: 'POST only' });
     const body = await readBody(req);
+    if (!url.pathname.endsWith('/term-stream')) startKeepalive(req, res);
 
     if (url.pathname === '/v1/workspaces/ensure') {
       return send(res, 200, await ensureWorkspace(body));
