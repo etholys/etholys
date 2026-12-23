@@ -2,7 +2,7 @@
 
 **Status:** F0–F4 feito · **F5 MVP** (motor agente com tools, test verify, publish gates) · **F5c live preview** · **F5d streaming, stop, terminal, checkpoints** · ponte MUSE → ANVIL  
 **Versão:** 0.6  
-**Data:** 2026-12-23  
+**Data:** 2026-12-23 (e2e)  
 **Público:** admin Etholys / agentes de IA  
 
 **Fonte de verdade** para o desenvolvedor de código interno (**estilo Claude Code** no browser: chat → aplica ficheiros → PR → Contabo), exclusivo do Lab.  
