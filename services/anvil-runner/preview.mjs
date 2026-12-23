@@ -394,7 +394,7 @@ async function startPreview(id, opts = {}) {
 
 function localFetch(p, timeoutMs = 120_000, cookie = '') {
   return new Promise((resolve, reject) => {
-    const headers = { host: new URL(PUBLIC_ORIGIN).host, 'x-forwarded-proto': PUBLIC_HTTPS ? 'https' : 'http' };
+    const headers = { host: new URL(PUBLIC_ORIGIN).host, 'x-forwarded-proto': 'http' };
     if (cookie) headers.cookie = cookie;
     const req = http.request(
       { host: '127.0.0.1', port: APP_PORT, method: 'GET', path: p, headers },
@@ -579,7 +579,9 @@ const proxy = http.createServer(async (req, res) => {
     return page(res, 503, state.phase, msg, state.phase === 'preparing' || state.phase === 'starting');
   }
   state.lastActivityAt = Date.now();
-  const headers = { ...req.headers, cookie: stripCookie(req.headers.cookie, COOKIE) };
+  // `next dev` keeps its own host (localhost:3101) in nextUrl.origin; with proto https the
+  // middleware's self-fetches (/api/internal/*-scope) hit TLS on a plain-HTTP port.
+  const headers = { ...req.headers, cookie: stripCookie(req.headers.cookie, COOKIE), 'x-forwarded-proto': 'http' };
   if (!headers.cookie) delete headers.cookie;
   const up = http.request({ host: '127.0.0.1', port: APP_PORT, method: req.method, path: req.url, headers }, (ur) => {
     res.writeHead(ur.statusCode || 502, withPreviewHeaders(ur.headers, isHttps(req)));
