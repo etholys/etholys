@@ -20,6 +20,8 @@ import {
   FlaskConical,
   Upload,
   ShieldCheck,
+  Square,
+  MonitorPlay,
 } from 'lucide-react';
 
 function isFileWorkspace(kind: string | undefined): boolean {
@@ -38,6 +40,20 @@ type LiveStep = {
   output?: string;
   text?: string;
   done?: boolean;
+};
+
+type PreviewView = {
+  phase: 'idle' | 'preparing' | 'starting' | 'running' | 'error';
+  otherSessionActive: boolean;
+  startedAt: string | null;
+  readyAt: string | null;
+  idleTimeoutMin: number;
+  stopReason: string | null;
+  error: string | null;
+  login: { email: string; password: string } | null;
+  memory: { hostAvailableMb: number | null; containerMb: number | null };
+  errors: string[];
+  logTail: string;
 };
 
 type WorkspaceStatus = {
@@ -202,8 +218,17 @@ export default function AnvilProjectPage() {
   const [modelSelection, setModelSelection] = useState('auto');
   const [sending, setSending] = useState(false);
   const [tab, setTab] = useState<
-    'chat' | 'workspace' | 'files' | 'test' | 'publish' | 'git' | 'deploy' | 'members' | 'settings'
+    'chat' | 'workspace' | 'preview' | 'files' | 'test' | 'publish' | 'git' | 'deploy' | 'members' | 'settings'
   >('chat');
+  const [stopping, setStopping] = useState(false);
+  const [livePreview, setLivePreview] = useState<{
+    enabled: boolean;
+    preview?: PreviewView;
+    depsPending?: string;
+  } | null>(null);
+  const [previewBusy, setPreviewBusy] = useState(false);
+  const [previewFrame, setPreviewFrame] = useState<string | null>(null);
+  const [previewPath, setPreviewPath] = useState('/');
   const [gitBusy, setGitBusy] = useState<'sync' | 'pr' | 'ship' | 'verify' | 'publish' | null>(null);
   const [verifyLog, setVerifyLog] = useState('');
   const [verifyOk, setVerifyOk] = useState<boolean | null>(null);
@@ -586,6 +611,8 @@ export default function AnvilProjectPage() {
     setWsDiff('');
     setTermLog([]);
     setPublishResult(null);
+    setLivePreview(null);
+    setPreviewFrame(null);
   }, [sessionId]);
 
   useEffect(() => {
@@ -698,6 +725,82 @@ export default function AnvilProjectPage() {
       setLiveModel('');
     }
   };
+
+  const stopAgent = async () => {
+    if (!sessionId) return;
+    setStopping(true);
+    try {
+      await fetch(`/api/lab/anvil/sessions/${sessionId}/stop`, { method: 'POST' });
+    } finally {
+      setStopping(false);
+    }
+  };
+
+  const loadPreview = useCallback(async (sid: string, path = '/') => {
+    const res = await fetch(`/api/lab/anvil/sessions/${sid}/preview?path=${encodeURIComponent(path)}`);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      setError(data.error || 'Preview indisponível');
+      return null;
+    }
+    setLivePreview((prev) => ({ enabled: !!data.enabled, preview: data.preview, depsPending: prev?.depsPending }));
+    return data as { enabled: boolean; preview?: PreviewView; openUrl?: string | null };
+  }, []);
+
+  const previewAction = async (action: 'start' | 'restart' | 'stop') => {
+    if (!sessionId) return;
+    setPreviewBusy(true);
+    setError('');
+    try {
+      const res = await fetch(`/api/lab/anvil/sessions/${sessionId}/preview`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(data.error || 'Erro no preview');
+        return;
+      }
+      if (action !== 'start' || !previewFrame) setPreviewFrame(null);
+      setLivePreview({ enabled: true, preview: data.preview, depsPending: data.depsPending });
+    } finally {
+      setPreviewBusy(false);
+    }
+  };
+
+  const openPreviewTab = async () => {
+    if (!sessionId) return;
+    const data = await loadPreview(sessionId, previewPath);
+    if (data?.openUrl) window.open(data.openUrl, '_blank', 'noopener');
+  };
+
+  const showPreviewPath = async () => {
+    if (!sessionId) return;
+    const data = await loadPreview(sessionId, previewPath);
+    if (data?.openUrl) setPreviewFrame(data.openUrl);
+  };
+
+  // Preview: estado ao abrir o separador + polling enquanto prepara/compila.
+  const previewPhase = livePreview?.preview?.phase;
+  const previewWaiting = previewPhase === 'preparing' || previewPhase === 'starting';
+  useEffect(() => {
+    if (tab !== 'preview' || !sessionId) return;
+    let cancelled = false;
+    const tick = async () => {
+      const data = await loadPreview(sessionId);
+      if (cancelled || !data) return;
+      if (data.preview?.phase === 'running' && data.openUrl) {
+        setPreviewFrame((cur) => cur || data.openUrl || null);
+      }
+    };
+    tick();
+    const iv = previewWaiting ? setInterval(tick, 4000) : null;
+    return () => {
+      cancelled = true;
+      if (iv) clearInterval(iv);
+    };
+  }, [tab, sessionId, previewWaiting, loadPreview]);
 
   const loadDiff = async (path?: string) => {
     if (!sessionId) return;
@@ -896,7 +999,10 @@ export default function AnvilProjectPage() {
           [
             ['chat', t('Chat', 'Chat', 'Chat')],
             ...(isGitWorkspace(project.workspaceKind)
-              ? ([['workspace', t('Workspace', 'Workspace', 'Workspace')]] as const)
+              ? ([
+                  ['workspace', t('Workspace', 'Workspace', 'Workspace')],
+                  ['preview', t('Vista previa', 'Preview', 'Preview')],
+                ] as const)
               : []),
             ['files', t('Archivos', 'Ficheiros', 'Files')],
             ...(isFileWorkspace(project.workspaceKind)
@@ -1136,13 +1242,24 @@ export default function AnvilProjectPage() {
                 )}
                 className="flex-1 px-3 py-2 bg-slate-800 border border-slate-700 rounded-xl text-sm text-white resize-none"
               />
-              <button
-                onClick={sendMessage}
-                disabled={sending || !input.trim()}
-                className="px-4 py-2 bg-amber-600 hover:bg-amber-500 text-white rounded-xl disabled:opacity-50"
-              >
-                <Send className="w-4 h-4" />
-              </button>
+              {sending ? (
+                <button
+                  onClick={stopAgent}
+                  disabled={stopping}
+                  title={t('Detener el agente', 'Parar o agente', 'Stop the agent')}
+                  className="px-4 py-2 bg-red-700 hover:bg-red-600 text-white rounded-xl disabled:opacity-50"
+                >
+                  {stopping ? <Loader2 className="w-4 h-4 animate-spin" /> : <Square className="w-4 h-4" />}
+                </button>
+              ) : (
+                <button
+                  onClick={sendMessage}
+                  disabled={!input.trim()}
+                  className="px-4 py-2 bg-amber-600 hover:bg-amber-500 text-white rounded-xl disabled:opacity-50"
+                >
+                  <Send className="w-4 h-4" />
+                </button>
+              )}
               </div>
             </div>
           </div>
@@ -1283,6 +1400,196 @@ export default function AnvilProjectPage() {
                     </button>
                   </div>
                 </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
+      {tab === 'preview' && isGitWorkspace(project.workspaceKind) && (
+        <div className="bg-slate-900 rounded-2xl border border-slate-800 p-4 space-y-4">
+          {!sessionId ? (
+            <p className="text-sm text-slate-400">
+              {t(
+                'Abre o crea una sesión: la vista previa muestra los cambios de esa sesión antes de publicar.',
+                'Abre ou cria uma sessão: o preview mostra as alterações dessa sessão antes de publicar.',
+                'Open or create a session: the preview shows that session’s changes before publishing.',
+              )}
+            </p>
+          ) : livePreview && !livePreview.enabled ? (
+            <p className="text-sm text-slate-400">
+              {t(
+                'Vista previa en vivo desactivada en este servidor (ANVIL_PREVIEW_ENABLED).',
+                'Preview ao vivo desactivado neste servidor (ANVIL_PREVIEW_ENABLED).',
+                'Live preview is disabled on this server (ANVIL_PREVIEW_ENABLED).',
+              )}
+            </p>
+          ) : (
+            <>
+              <div className="flex items-center justify-between gap-3 flex-wrap">
+                <h3 className="font-semibold text-white flex items-center gap-2">
+                  <MonitorPlay className="w-4 h-4 text-amber-400" />
+                  {t('Vista previa en vivo', 'Preview ao vivo', 'Live preview')}
+                  <span
+                    className={`text-[10px] uppercase px-2 py-0.5 rounded-full ${
+                      previewPhase === 'running'
+                        ? 'bg-emerald-500/15 text-emerald-300'
+                        : previewPhase === 'error'
+                          ? 'bg-red-500/15 text-red-300'
+                          : 'bg-slate-700 text-slate-300'
+                    }`}
+                  >
+                    {livePreview?.depsPending ? 'deps' : previewPhase || '…'}
+                  </span>
+                </h3>
+                <div className="flex gap-2 flex-wrap">
+                  {previewPhase === 'running' || previewWaiting ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => previewAction('restart')}
+                        disabled={previewBusy}
+                        className="px-3 py-1.5 text-xs rounded-lg border border-slate-600 text-slate-300 hover:bg-slate-800 disabled:opacity-50"
+                      >
+                        {t('Reiniciar', 'Reiniciar', 'Restart')}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => previewAction('stop')}
+                        disabled={previewBusy}
+                        className="px-3 py-1.5 text-xs rounded-lg border border-red-500/40 text-red-300 hover:bg-red-500/10 disabled:opacity-50"
+                      >
+                        {t('Detener', 'Parar', 'Stop')}
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => previewAction('start')}
+                      disabled={previewBusy}
+                      className="flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-lg bg-amber-600 text-white hover:bg-amber-500 disabled:opacity-50"
+                    >
+                      {previewBusy ? <Loader2 className="w-3 h-3 animate-spin" /> : <MonitorPlay className="w-3 h-3" />}
+                      {t('Iniciar vista previa', 'Iniciar preview', 'Start preview')}
+                    </button>
+                  )}
+                </div>
+              </div>
+              <p className="text-xs text-slate-500">
+                {t(
+                  'Ejecuta la app de esta sesión (next dev) con una base de datos de staging desechable (sin datos reales). Una sola vista previa activa a la vez; se detiene tras',
+                  'Corre a app desta sessão (next dev) com uma base de dados de staging descartável (sem dados reais). Um só preview activo de cada vez; pára após',
+                  'Runs this session’s app (next dev) against a disposable staging database (no real data). One active preview at a time; stops after',
+                )}{' '}
+                {livePreview?.preview?.idleTimeoutMin ?? 20} min {t('sin uso.', 'sem uso.', 'idle.')}
+              </p>
+              {livePreview?.depsPending && (
+                <p className="text-xs text-amber-200/80 bg-amber-500/10 border border-amber-500/20 rounded-lg px-3 py-2">
+                  {t(
+                    'Instalando dependencias del workspace (primera vez ~3–8 min). Pulsa «Iniciar» de nuevo en unos minutos.',
+                    'A instalar dependências do workspace (primeira vez ~3–8 min). Carrega «Iniciar» de novo dentro de alguns minutos.',
+                    'Installing workspace dependencies (first time ~3–8 min). Press Start again in a few minutes.',
+                  )}
+                </p>
+              )}
+              {livePreview?.preview?.otherSessionActive && (
+                <p className="text-xs text-slate-400">
+                  {t(
+                    'Otra sesión tiene la vista previa activa; iniciar aquí la detiene.',
+                    'Outra sessão tem o preview activo; iniciar aqui pára-o.',
+                    'Another session has the preview running; starting here stops it.',
+                  )}
+                </p>
+              )}
+              {livePreview?.preview?.stopReason && previewPhase === 'idle' && (
+                <p className="text-xs text-slate-500">
+                  {t('Última parada:', 'Última paragem:', 'Last stop:')} {livePreview.preview.stopReason}
+                </p>
+              )}
+              {livePreview?.preview?.error && (
+                <pre className="text-xs font-mono bg-red-500/10 border border-red-500/20 rounded-xl p-3 text-red-200 whitespace-pre-wrap max-h-48 overflow-auto">
+                  {livePreview.preview.error}
+                </pre>
+              )}
+              {previewWaiting && (
+                <p className="text-xs text-amber-300 flex items-center gap-2">
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                  {t(
+                    'Preparando base de datos y compilando (1–3 min la primera vez)…',
+                    'A preparar base de dados e a compilar (1–3 min na primeira vez)…',
+                    'Preparing database and compiling (1–3 min the first time)…',
+                  )}
+                </p>
+              )}
+              {previewPhase === 'running' && (
+                <div className="space-y-2">
+                  {livePreview?.preview?.login && (
+                    <p className="text-xs text-slate-400">
+                      {t('Login de la vista previa:', 'Login do preview:', 'Preview login:')}{' '}
+                      <span className="font-mono text-slate-200">{livePreview.preview.login.email}</span> ·{' '}
+                      <span className="font-mono text-slate-200">{livePreview.preview.login.password}</span>
+                    </p>
+                  )}
+                  <div className="flex gap-2 flex-wrap">
+                    <input
+                      value={previewPath}
+                      onChange={(e) => setPreviewPath(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') showPreviewPath();
+                      }}
+                      placeholder="/hub"
+                      className="flex-1 min-w-[160px] px-3 py-1.5 bg-slate-950 border border-slate-700 rounded-lg text-xs text-slate-100 font-mono"
+                    />
+                    <button
+                      type="button"
+                      onClick={showPreviewPath}
+                      className="px-3 py-1.5 text-xs rounded-lg bg-slate-700 text-white hover:bg-slate-600"
+                    >
+                      {t('Ir', 'Ir', 'Go')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={openPreviewTab}
+                      className="flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-lg border border-amber-500/30 text-amber-300 hover:bg-amber-500/10"
+                    >
+                      <ExternalLink className="w-3 h-3" />
+                      {t('Abrir en pestaña', 'Abrir em separador', 'Open in new tab')}
+                    </button>
+                  </div>
+                  {previewFrame && (
+                    <iframe
+                      src={previewFrame}
+                      title="ANVIL preview"
+                      sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-downloads"
+                      className="w-full h-[70vh] rounded-xl border border-slate-700 bg-white"
+                    />
+                  )}
+                  <p className="text-[11px] text-slate-500">
+                    {t(
+                      'Si el iframe no inicia sesión (cookies de terceros bloqueadas), usa «Abrir en pestaña».',
+                      'Se o iframe não fizer login (cookies de terceiros bloqueados), usa «Abrir em separador».',
+                      'If login fails inside the iframe (third-party cookies blocked), use “Open in new tab”.',
+                    )}
+                  </p>
+                </div>
+              )}
+              {(livePreview?.preview?.errors?.length ?? 0) > 0 && (
+                <details className="text-xs">
+                  <summary className="cursor-pointer text-red-300">
+                    {t('Errores recientes', 'Erros recentes', 'Recent errors')} ({livePreview?.preview?.errors.length})
+                  </summary>
+                  <pre className="mt-2 font-mono bg-slate-950 border border-slate-800 rounded-xl p-3 text-red-200 whitespace-pre-wrap max-h-60 overflow-auto">
+                    {livePreview?.preview?.errors.join('\n')}
+                  </pre>
+                </details>
+              )}
+              {livePreview?.preview?.logTail && (
+                <details className="text-xs">
+                  <summary className="cursor-pointer text-slate-400">Log</summary>
+                  <pre className="mt-2 font-mono bg-slate-950 border border-slate-800 rounded-xl p-3 text-slate-300 whitespace-pre-wrap max-h-72 overflow-auto">
+                    {livePreview.preview.logTail}
+                  </pre>
+                </details>
               )}
             </>
           )}
@@ -1564,9 +1871,9 @@ export default function AnvilProjectPage() {
                 {' · '}
                 {wsStatus?.changedFiles.length ?? 0} {t('archivos', 'ficheiros', 'files')}.{' '}
                 {t(
-                  'Integra main antes del PR (para en conflicto, sin pérdida). Merge + Deploy hace squash a main y dispara Ship (Contabo).',
-                  'Integra main antes do PR (pára em conflito, sem perda). Merge + Deploy faz squash para main e dispara Ship (Contabo).',
-                  'Merges main before the PR (stops on conflict, no data loss). Merge + Deploy squashes into main and triggers Ship (Contabo).',
+                  'Si no hay verify del contenido actual, Publicar ejecuta typecheck + tests relevantes primero. Integra main antes del PR (para en conflicto, sin pérdida). Merge + Deploy hace squash a main y dispara Ship (Contabo).',
+                  'Se não houver verify do conteúdo actual, Publicar corre typecheck + testes relevantes primeiro. Integra main antes do PR (pára em conflito, sem perda). Merge + Deploy faz squash para main e dispara Ship (Contabo).',
+                  'Without a verify of the current content, Publish runs typecheck + relevant tests first. Merges main before the PR (stops on conflict, no data loss). Merge + Deploy squashes into main and triggers Ship (Contabo).',
                 )}
               </p>
               <div className="flex flex-wrap gap-2">
@@ -1582,7 +1889,7 @@ export default function AnvilProjectPage() {
                 <button
                   type="button"
                   onClick={() => publishWorkspace('merge_ship')}
-                  disabled={!isOwner || gitBusy === 'publish' || !publishGate?.ok}
+                  disabled={!isOwner || gitBusy === 'publish'}
                   className="flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-700 text-white hover:bg-emerald-600 disabled:opacity-50 text-sm"
                 >
                   <Rocket className="w-4 h-4" />

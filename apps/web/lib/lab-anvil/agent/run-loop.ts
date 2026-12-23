@@ -8,12 +8,19 @@ import {
 import { buildAnvilRunnerSystemPrompt, buildAnvilToolSystemPrompt } from '../prompts';
 import { checkProjectPolicy } from '../policy';
 import type { LabAnvilProjectContext } from '../types';
-import { ANVIL_AGENT_TOOLS, ANVIL_RUNNER_TOOLS, ANVIL_WRITE_TOOL_NAMES } from './tool-definitions';
+import {
+  ANVIL_AGENT_TOOLS,
+  ANVIL_PREVIEW_TOOLS,
+  ANVIL_RUNNER_TOOLS,
+  ANVIL_WRITE_TOOL_NAMES,
+} from './tool-definitions';
 import { executeAnvilTool } from './execute-tool';
 import { pickAnvilModelForTurn } from './auto-model';
 import { ensureSessionWorkspace, usesRunnerWorkspace } from '../runner/workspace';
 import { workspaceAction, type RunnerWorkspaceStatus } from '../runner/client';
+import { isPreviewEnabled } from '../preview-live/client';
 import { buildHistoryMessages, compactOldToolResults } from './messages';
+import { beginAgentTurn, endAgentTurn } from './abort-registry';
 
 const MAX_TOOL_ITERATIONS_FILES = 12;
 const MAX_TOOL_ITERATIONS_RUNNER = 36;
@@ -25,6 +32,7 @@ export type AnvilLoopEvent =
   | { type: 'assistant_text'; text: string }
   | { type: 'tool_call'; name: string; id: string; input: Record<string, unknown> }
   | { type: 'tool_result'; name: string; id: string; output: string }
+  | { type: 'stopped' }
   | { type: 'done'; messageId: string };
 
 export async function runAnvilAgentLoop(opts: {
@@ -93,6 +101,7 @@ export async function runAnvilAgentLoop(opts: {
 
   const runner = usesRunnerWorkspace(project);
   let workspace: RunnerWorkspaceStatus | null = null;
+  const abort = beginAgentTurn(session.id);
 
   try {
     if (runner) {
@@ -100,10 +109,13 @@ export async function runAnvilAgentLoop(opts: {
       opts.onEvent?.({ type: 'workspace', status: workspace });
     }
 
+    const preview = runner && isPreviewEnabled();
     const system = runner
-      ? buildAnvilRunnerSystemPrompt(project, project.agent?.systemPromptExtra, workspace)
+      ? buildAnvilRunnerSystemPrompt(project, project.agent?.systemPromptExtra, workspace, { preview })
       : buildAnvilToolSystemPrompt(project, project.agent?.systemPromptExtra);
-    const tools = runner ? ANVIL_RUNNER_TOOLS : ANVIL_AGENT_TOOLS;
+    const tools = runner
+      ? [...ANVIL_RUNNER_TOOLS, ...(preview ? ANVIL_PREVIEW_TOOLS : [])]
+      : ANVIL_AGENT_TOOLS;
     const maxIterations = runner ? MAX_TOOL_ITERATIONS_RUNNER : MAX_TOOL_ITERATIONS_FILES;
     const anthropicMessages: LlmAnthropicTurnMessage[] = buildHistoryMessages(
       session.messages,
@@ -133,8 +145,13 @@ export async function runAnvilAgentLoop(opts: {
     let verifyFailedRecently = false;
     let writeSinceLastVerifyOk = 0;
     let hitIterationCap = true;
+    let stopped = false;
 
     for (let iter = 0; iter < maxIterations; iter++) {
+      if (abort.signal.aborted) {
+        stopped = true;
+        break;
+      }
       const recentTools = toolLog.slice(-6).map((t) => t.name);
       const picked = pickAnvilModelForTurn({
         userMessage: opts.userMessage,
@@ -153,15 +170,25 @@ export async function runAnvilAgentLoop(opts: {
       });
 
       compactOldToolResults(anthropicMessages);
-      const turn = await llmGenerateToolTurn({
-        systemInstruction: system,
-        messages: anthropicMessages,
-        tools,
-        maxOutputTokens: picked.tier === 'fast' ? 8000 : 16000,
-        temperature: 0.2,
-        model: picked.model,
-        timeoutMs: 240_000,
-      });
+      let turn: Awaited<ReturnType<typeof llmGenerateToolTurn>>;
+      try {
+        turn = await llmGenerateToolTurn({
+          systemInstruction: system,
+          messages: anthropicMessages,
+          tools,
+          maxOutputTokens: picked.tier === 'fast' ? 8000 : 16000,
+          temperature: 0.2,
+          model: picked.model,
+          timeoutMs: 240_000,
+          signal: abort.signal,
+        });
+      } catch (e) {
+        if (abort.signal.aborted) {
+          stopped = true;
+          break;
+        }
+        throw e;
+      }
 
       modelTurns.push({
         iteration: iter,
@@ -187,6 +214,10 @@ export async function runAnvilAgentLoop(opts: {
 
       const toolResultBlocks: Array<Record<string, unknown>> = [];
       for (const tu of turn.toolUses) {
+        if (abort.signal.aborted) {
+          stopped = true;
+          break;
+        }
         opts.onEvent?.({ type: 'tool_call', name: tu.name, id: tu.id, input: tu.input });
         const output = await executeAnvilTool(toolCtx, tu.name, tu.input);
         opts.onEvent?.({ type: 'tool_result', name: tu.name, id: tu.id, output: output.slice(0, 6000) });
@@ -237,9 +268,17 @@ export async function runAnvilAgentLoop(opts: {
         }
       }
 
+      if (stopped) break;
       anthropicMessages.push({ role: 'user', content: toolResultBlocks });
     }
 
+    if (stopped) {
+      hitIterationCap = false;
+      opts.onEvent?.({ type: 'stopped' });
+      finalText +=
+        (finalText ? '\n\n' : '') +
+        '⏹ Parado pelo utilizador. O que já foi feito está guardado no workspace — escreve o próximo passo para continuar.';
+    }
     if (hitIterationCap) {
       finalText +=
         (finalText ? '\n\n' : '') +
@@ -272,6 +311,7 @@ export async function runAnvilAgentLoop(opts: {
           toolsUsed: [...new Set(toolLog.map((t) => t.name))],
           writtenPaths,
           engine: runner ? 'anvil-runner-v1' : 'anvil-tool-loop-v1',
+          ...(stopped ? { stoppedByUser: true } : {}),
           modelSelection: opts.modelSelection || 'auto',
           modelRouting: modelTurns,
           estimatedUsd: modelTurns.reduce((s, m) => s + (m.estimatedUsd || 0), 0) || undefined,
@@ -312,6 +352,8 @@ export async function runAnvilAgentLoop(opts: {
       });
     }
     throw e;
+  } finally {
+    endAgentTurn(session.id, abort);
   }
 }
 

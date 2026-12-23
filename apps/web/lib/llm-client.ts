@@ -634,6 +634,20 @@ function withCacheBreakpoint(messages: LlmAnthropicTurnMessage[]): LlmAnthropicT
  * Um turno Messages API com tools client-side (tool_use → caller executa → tool_result).
  * Não altera llmGenerateContent — uso ANVIL / agentes com loop próprio.
  */
+/** Timeout + cancelamento externo opcional num só signal. */
+function withAbortSignal(external: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  if (!external) return timeout;
+  const ctrl = new AbortController();
+  const abort = (s: AbortSignal) => ctrl.abort(s.reason);
+  if (external.aborted) abort(external);
+  else {
+    external.addEventListener('abort', () => abort(external), { once: true });
+    timeout.addEventListener('abort', () => abort(timeout), { once: true });
+  }
+  return ctrl.signal;
+}
+
 export async function llmGenerateToolTurn(opts: {
   systemInstruction: string;
   messages: LlmAnthropicTurnMessage[];
@@ -642,6 +656,8 @@ export async function llmGenerateToolTurn(opts: {
   temperature?: number;
   model?: string;
   timeoutMs?: number;
+  /** Cancela o pedido (ex.: botão «Parar» do ANVIL). */
+  signal?: AbortSignal;
 }): Promise<LlmToolTurnResult> {
   const preferred = opts.model?.trim();
   const pool = getLlmModelCandidates();
@@ -673,7 +689,7 @@ export async function llmGenerateToolTurn(opts: {
           'anthropic-version': ANTHROPIC_VERSION,
         },
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(opts.timeoutMs ?? LLM_FETCH_TIMEOUT_MS),
+        signal: withAbortSignal(opts.signal, opts.timeoutMs ?? LLM_FETCH_TIMEOUT_MS),
       });
 
       const errText = await response.text();
@@ -738,6 +754,7 @@ export async function llmGenerateToolTurn(opts: {
       };
     } catch (e: unknown) {
       lastError = e instanceof Error ? e : new Error(String(e));
+      if (opts.signal?.aborted) throw lastError;
       if (lastError instanceof LlmProviderError && lastError.code === 'auth') throw lastError;
       if (isModelNotFoundError(lastError.message)) continue;
       if (lastError instanceof LlmProviderError && lastError.code === 'billing') continue;

@@ -45,6 +45,7 @@ services:
     networks:
       - etholys
       - anvil
+      - anvil_preview
 
   # ANVIL (Lab) — workspaces git isolados para o agente. Só na rede interna `anvil`
   # (sem Postgres, sem portas publicadas). Segredos em infra/anvil-runner.env.
@@ -62,6 +63,8 @@ services:
     mem_limit: 2560m
     memswap_limit: 3072m
     cpus: 1.5
+    # Prioridade de CPU abaixo de web/Postgres/CHORUS (1024 por defeito).
+    cpu_shares: 512
     pids_limit: 512
     security_opt:
       - no-new-privileges:true
@@ -75,6 +78,71 @@ services:
       - FOWNER
     networks:
       - anvil
+
+  # ANVIL live preview — `next dev` de UMA sessão de cada vez contra Postgres de staging descartável.
+  # Só redes internas (sem saída para a internet, sem rota para o Postgres de produção).
+  # Opt-in: docker compose -f docker-compose.prod.yml --profile anvil-preview up -d --build anvil-preview
+  anvil-preview:
+    profiles: ['anvil-preview']
+    build:
+      context: ../services/anvil-runner
+      dockerfile: Dockerfile
+    image: etholys-anvil-runner-preview
+    container_name: etholys-anvil-preview
+    restart: unless-stopped
+    init: true
+    entrypoint: ['/app/preview-entrypoint.sh']
+    env_file:
+      - path: ./anvil-preview.env
+        required: false
+    environment:
+      ANVIL_PREVIEW_DATABASE_URL: postgresql://preview@anvil-preview-db:5432/etholys_preview
+    volumes:
+      - anvil_runner_data:/data
+    mem_limit: 3072m
+    memswap_limit: 3584m
+    cpus: 1.5
+    cpu_shares: 256
+    pids_limit: 768
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETUID
+      - SETGID
+      - DAC_OVERRIDE
+      - FOWNER
+    healthcheck:
+      test: ['CMD', 'node', '-e', "fetch('http://127.0.0.1:8792/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    depends_on:
+      - anvil-preview-db
+    networks:
+      - anvil_preview
+      - anvil_preview_db
+
+  # Postgres de staging só para previews (dados descartáveis; nunca dados de produção).
+  anvil-preview-db:
+    profiles: ['anvil-preview']
+    image: postgres:16-alpine
+    container_name: etholys-anvil-preview-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: preview
+      POSTGRES_DB: etholys_preview
+      # Rede interna exclusiva do contentor de preview.
+      POSTGRES_HOST_AUTH_METHOD: trust
+    command: ['postgres', '-c', 'shared_buffers=64MB', '-c', 'max_connections=40', '-c', 'fsync=off', '-c', 'synchronous_commit=off', '-c', 'full_page_writes=off']
+    volumes:
+      - anvil_preview_pgdata:/var/lib/postgresql/data
+    mem_limit: 512m
+    cpu_shares: 256
+    networks:
+      - anvil_preview_db
 
   caddy:
     image: caddy:2-alpine
@@ -103,6 +171,7 @@ services:
       - web
     networks:
       - etholys
+      - anvil_preview
 
 volumes:
   etholys_pgdata_prod:
@@ -110,9 +179,16 @@ volumes:
   caddy_data:
   caddy_config:
   anvil_runner_data:
+  anvil_preview_pgdata:
 
 networks:
   etholys:
     driver: bridge
   anvil:
     driver: bridge
+  anvil_preview:
+    driver: bridge
+    internal: true
+  anvil_preview_db:
+    driver: bridge
+    internal: true

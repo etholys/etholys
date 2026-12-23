@@ -1,8 +1,8 @@
 # ETHOLYS Lab — ANVIL (agente de engenharia interno)
 
-**Status:** F0–F4 feito · **F5 MVP** (motor agente com tools, test verify, publish gates) · ponte MUSE → ANVIL  
-**Versão:** 0.4  
-**Data:** 2026-12-22  
+**Status:** F0–F4 feito · **F5 MVP** (motor agente com tools, test verify, publish gates) · **F5c live preview** · ponte MUSE → ANVIL  
+**Versão:** 0.5  
+**Data:** 2026-12-23  
 **Público:** admin Etholys / agentes de IA  
 
 **Fonte de verdade** para o desenvolvedor de código interno (**estilo Claude Code** no browser: chat → aplica ficheiros → PR → Contabo), exclusivo do Lab.  
@@ -167,6 +167,43 @@ UI: chat via SSE (passos das tools ao vivo), separador **Workspace** (branch, fi
 APIs web: `GET/POST /api/lab/anvil/sessions/[id]/workspace` (status / `diff` / `exec`), `POST …/test/verify` e `GET/POST …/publish` aceitam `sessionId`.
 
 Testes: `cd apps/web && npm run test:anvil` · runner: `cd services/anvil-runner && npm test`.
+
+Extras F5b (dez/2026):
+
+- **Verify = tsc + testes relevantes** — além do `tsc`, o runner corre `tsx --test` nos testes ligados ao diff (`tests/<área>/` para alterações em `lib/<área>/` ou `app/api/<área>/`; `app/api/lab/anvil` → `tests/lab-anvil`; ficheiros de teste alterados correm directamente). OK exige ambos.
+- **Publicar corre o verify** automaticamente quando não há verify OK do tree actual (sem override).
+- **Parar** — botão no chat (`POST /api/lab/anvil/sessions/[id]/stop`): aborta o pedido LLM em curso e pára o loop após a tool actual; o trabalho fica no workspace.
+- **Limpeza** — worktrees sem actividade há > `ANVIL_WS_IDLE_DAYS` (7) são removidos a cada 6 h (branch e commits ficam no clone base; `ensure` recria). Manual: `POST /v1/maintenance/cleanup { maxIdleDays, dryRun }`.
+
+### F5c — Live preview por sessão
+
+Ver as alterações **antes** de publicar: `next dev` do workspace da sessão contra um **Postgres de staging descartável**.
+
+| Peça | Detalhe |
+|------|---------|
+| Contentor | `etholys-anvil-preview` (mesma imagem do runner, `preview.mjs`), perfil compose `anvil-preview`. 3 GB / 1.5 CPU / `cpu_shares 256` (abaixo de web, Postgres e CHORUS) |
+| Staging DB | `etholys-anvil-preview-db` (postgres:16, 512 MB, `fsync=off`). Schema via `prisma db push` do schema **da sessão**; seed: 1 login admin + empresa demo. **Nunca** dados de produção |
+| Redes | `anvil_preview` (web + caddy + preview) e `anvil_preview_db` (preview + db), ambas `internal: true` — sem internet, sem rota para o Postgres de prod |
+| Uma de cada vez | Arrancar numa sessão pára a anterior. Pára sozinho após 20 min sem pedidos HTTP ou se a RAM livre do host < 900 MB; recusa arrancar com < ~2.1 GB livres |
+| Acesso | `https://<ANVIL_PREVIEW_DOMAIN>` (por defeito `preview.84-247-187-155.sslip.io`, domínio separado de etholys.com de propósito). O web emite um handshake HMAC de 2 min (`/__anvil_gate?t=`) só a quem tem acesso ao projeto; o contentor troca-o por cookie `__anvil_pv` (8 h, preso à sessão). Sem cookie → 401 |
+| Agente | Tools `start_preview`, `preview_status`, `preview_fetch` (GET interno a uma rota → status, snippet, erros de compilação) — só com `ANVIL_PREVIEW_ENABLED=1` |
+| UI | Separador **Preview**: iniciar/reiniciar/parar, login demo, iframe + "Abrir em separador", erros e log |
+| API web | `GET/POST /api/lab/anvil/sessions/[id]/preview` (`action: start | restart | stop`) |
+
+Ops (Contabo):
+
+```bash
+# infra/anvil-preview.env (não versionado): ANVIL_PREVIEW_SECRET=<openssl rand -hex 32>
+#   ANVIL_PREVIEW_PUBLIC_ORIGIN=https://preview.84-247-187-155.sslip.io
+#   ANVIL_PREVIEW_FRAME_ANCESTORS=https://app.etholys.com
+cd /opt/etholys/infra
+docker compose -f docker-compose.prod.yml --profile anvil-preview up -d --build anvil-preview anvil-preview-db
+docker network connect infra_anvil_preview etholys-caddy-prod   # sem recriar o Caddy
+docker cp Caddyfile etholys-caddy-prod:/config/Caddyfile.next && docker exec etholys-caddy-prod caddy reload --config /config/Caddyfile.next --adapter caddyfile
+# web (.env): ANVIL_PREVIEW_ENABLED=1, ANVIL_PREVIEW_URL=http://anvil-preview:8792, ANVIL_PREVIEW_SECRET=<igual>, ANVIL_PREVIEW_PUBLIC_ORIGIN=<igual>
+```
+
+Desligar: `ANVIL_PREVIEW_ENABLED=0` no web + `docker stop etholys-anvil-preview etholys-anvil-preview-db`.
 
 ### Ponte MUSE
 

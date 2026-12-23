@@ -45,6 +45,7 @@ export type RunnerVerifyResult = {
   totalErrors?: number;
   errorsInChanged?: Array<{ file: string; line: number; code: string; message: string }>;
   changedFiles: string[];
+  tests?: { ok: boolean; files: string[]; pass?: number; fail?: number } | null;
   tree?: string;
   head?: string;
   log: string;

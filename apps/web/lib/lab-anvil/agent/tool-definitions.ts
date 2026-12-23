@@ -237,6 +237,41 @@ export const ANVIL_RUNNER_TOOLS: LlmClientToolDefinition[] = [
   },
 ];
 
+/** Live preview (só quando ANVIL_PREVIEW_ENABLED=1): next dev da sessão contra Postgres de staging. */
+export const ANVIL_PREVIEW_TOOLS: LlmClientToolDefinition[] = [
+  {
+    name: 'start_preview',
+    description:
+      'Start (or restart) the live preview of this session: `next dev` of apps/web against a disposable staging database, visible to the user in the Preview tab. Only one preview runs at a time (starting stops any other session). Returns immediately; poll preview_status until phase=running (first compile 1-3 min).',
+    input_schema: {
+      type: 'object',
+      properties: {
+        restart: { type: 'boolean', description: 'Restart even if already running (e.g. after next.config or env changes).' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'preview_status',
+    description:
+      'Live preview state of this session: phase (idle|preparing|starting|running|error), recent compile/runtime errors and log tail.',
+    input_schema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'preview_fetch',
+    description:
+      'GET a path from the running preview (server-side, no login cookie) and return HTTP status, redirect location, a text snippet of the page and new server log lines (compile errors). Use to check that pages/API routes you changed compile and respond. Protected pages redirect to /login.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Path starting with /, e.g. /lab/anvil or /api/forge/health' },
+      },
+      required: ['path'],
+      additionalProperties: false,
+    },
+  },
+];
+
 export const ANVIL_WRITE_TOOL_NAMES = new Set(['write_file', 'edit_file', 'delete_file']);
 export const ANVIL_READ_ONLY_TOOL_NAMES = new Set([
   'grep_search',
@@ -246,4 +281,6 @@ export const ANVIL_READ_ONLY_TOOL_NAMES = new Set([
   'list_dir',
   'get_workspace_status',
   'git_diff',
+  'preview_status',
+  'preview_fetch',
 ]);

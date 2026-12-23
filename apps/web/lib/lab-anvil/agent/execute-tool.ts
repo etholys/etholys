@@ -7,6 +7,12 @@ import {
 import { runProjectVerify, runWorkspaceVerify } from '../safety/verify';
 import type { VerifyOutcome } from '../safety/verify';
 import { workspaceAction, RunnerError } from '../runner/client';
+import {
+  fetchSessionPreview,
+  previewStatus,
+  previewViewForSession,
+  startSessionPreview,
+} from '../preview-live/client';
 
 export type ToolExecutionContext = {
   projectId: string;
@@ -142,6 +148,32 @@ async function executeRunnerTool(
       }
       case 'get_workspace_status':
         return JSON.stringify(await workspaceAction(ws, 'status'));
+      case 'start_preview': {
+        const out = await startSessionPreview(ws, { restart: input.restart === true });
+        if (out.depsPending) {
+          return JSON.stringify({
+            phase: 'waiting_deps',
+            note: `Dependencies are ${out.depsPending} (npm ci, first time ~3-8 min). Call start_preview again later.`,
+          });
+        }
+        const v = previewViewForSession(out.status!, ws);
+        return JSON.stringify({ phase: v.phase, error: v.error, logTail: v.logTail.slice(-1500) });
+      }
+      case 'preview_status': {
+        const v = previewViewForSession(await previewStatus(), ws);
+        return JSON.stringify({
+          phase: v.phase,
+          otherSessionActive: v.otherSessionActive,
+          stopReason: v.stopReason,
+          error: v.error,
+          errors: v.errors,
+          logTail: v.logTail.slice(-3000),
+        });
+      }
+      case 'preview_fetch': {
+        const r = await fetchSessionPreview(ws, String(input.path || '/'));
+        return JSON.stringify(r);
+      }
       default:
         return JSON.stringify({ error: `Tool desconhecida: ${name}` });
     }

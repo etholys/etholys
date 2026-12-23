@@ -86,6 +86,7 @@ export function buildAnvilRunnerSystemPrompt(
   project: LabAnvilProjectContext,
   extra?: string | null,
   workspace?: { branch: string; baseBranch: string; changedFiles: Array<{ path: string }> } | null,
+  opts: { preview?: boolean } = {},
 ): string {
   const changed = workspace?.changedFiles?.length
     ? workspace.changedFiles.slice(0, 30).map((f) => `  - ${f.path}`).join('\n')
@@ -112,7 +113,11 @@ ${changed}
 - Never read or write .env files, keys or credentials; never print secrets.
 - Do not edit prisma/schema.prisma or prisma/migrations unless the user explicitly asks — publishing those is blocked by default (production runs migrate deploy on start).
 - Do not run git push, git reset --hard, force operations, or rewrite history — publishing is done by the owner from the Publicar tab. Local commits are fine but not required (work is auto-committed on publish).
-- Do not start long-running servers (next dev, etc.); commands time out.
+${
+  opts.preview
+    ? '- Never start servers with run_command (next dev, etc.). For UI/API changes use start_preview → preview_status (wait for phase=running) → preview_fetch on the pages/routes you touched, fix compile/runtime errors, and tell the user to check the Preview tab. Previews use a disposable staging database with demo data only.'
+    : '- Do not start long-running servers (next dev, etc.); commands time out.'
+}
 - Respect product rules in AGENTS.md (e.g. CHORUS naming, FORGE structure) — read it when touching those areas.
 
 ## IP policy

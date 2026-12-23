@@ -49,6 +49,25 @@ www.{$SITE_DOMAIN} {
 	}
 }
 
+# ANVIL live preview (Lab) — proxy para o contentor anvil-preview (perfil compose `anvil-preview`).
+# O acesso é controlado pelo próprio contentor (cookie assinado emitido pelo ANVIL); sem cookie → 401.
+# Domínio separado de etholys.com de propósito: código em preview não partilha site/cookies com a app.
+# Sem DNS próprio usa sslip.io (resolve para o IP do VPS; cert Let's Encrypt via HTTP-01).
+{$ANVIL_PREVIEW_DOMAIN:preview.84-247-187-155.sslip.io} {
+	reverse_proxy anvil-preview:3100 {
+		transport http {
+			read_timeout 10m
+			write_timeout 10m
+			dial_timeout 10s
+		}
+	}
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		X-Robots-Tag noindex
+	}
+}
+
 # CHORUS video host (docker meet stack on host :8000).
 # Só activo quando MEET_DOMAIN estiver definido (ex.: meet.etholys.com).
 # Sem `encode gzip` neste bloco: comprimir o upgrade `/xmpp-websocket` quebra a sala

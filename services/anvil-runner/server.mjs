@@ -15,8 +15,10 @@ import {
   parseGithubUrl,
   resolveInside,
 } from './lib/paths.mjs';
+import { lockKey, schemaSha } from './lib/deps.mjs';
+import { selectRelevantTests } from './lib/tests-select.mjs';
 
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 const PORT = Number(process.env.PORT || 8790);
 const DATA = process.env.ANVIL_RUNNER_DATA || '/data';
 const REPOS = path.join(DATA, 'repos');
@@ -28,6 +30,7 @@ const MAX_BODY = 6 * 1024 * 1024;
 const MAX_READ_BYTES = 2 * 1024 * 1024;
 const EXEC_DEFAULT_MS = 120_000;
 const EXEC_MAX_MS = 900_000;
+const WS_IDLE_DAYS = Math.max(1, Number(process.env.ANVIL_WS_IDLE_DAYS || 7));
 
 function loadSecret(file, envName) {
   const f = path.join('/run/anvil-secrets', file);
@@ -211,6 +214,9 @@ async function loadMeta(id) {
   try {
     const meta = JSON.parse(await fsp.readFile(metaPath(id), 'utf8'));
     if (!fs.existsSync(path.join(wsDir(id), '.git'))) throw new Error('missing');
+    // meta mtime = last activity (idle cleanup).
+    const now = new Date();
+    await fsp.utimes(metaPath(id), now, now).catch(() => {});
     return meta;
   } catch {
     throw Object.assign(new Error('workspace not found — call ensure first'), { status: 404 });
@@ -289,9 +295,7 @@ async function ensureWorkspace(body) {
 const depsJobs = new Map();
 
 function depsKeyFor(meta) {
-  const lock = path.join(wsDir(meta.workspaceId), meta.depsDir, 'package-lock.json');
-  if (!fs.existsSync(lock)) return null;
-  return crypto.createHash('sha256').update(fs.readFileSync(lock)).digest('hex').slice(0, 16);
+  return lockKey(path.join(wsDir(meta.workspaceId), meta.depsDir, 'package-lock.json'));
 }
 
 function depsState(meta) {
@@ -354,14 +358,6 @@ async function startDepsInstall(meta) {
     job.log += String(e?.stack || e);
   });
   return { state: 'installing', key };
-}
-
-function schemaSha(file) {
-  try {
-    return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
-  } catch {
-    return '';
-  }
 }
 
 // ---- git status / diff ----------------------------------------------------------
@@ -647,7 +643,9 @@ async function verifyTool(meta, body) {
   const changedSet = new Set(files.filter((f) => f.status !== 'D').map((f) => f.path));
   const errorsInChanged = errors.filter((e) => changedSet.has(e.file));
   const crashed = r.timedOut || (r.code !== 0 && errors.length === 0);
-  const ok = !crashed && errorsInChanged.length === 0;
+  const tscOk = !crashed && errorsInChanged.length === 0;
+  const tests = body.tests === false ? null : await runRelevantTests(meta, proj, [...changedSet], env);
+  const ok = tscOk && (!tests || tests.ok);
   const tree = (await gitOk(dir, ['write-tree'])).trim();
   const head = (await gitOk(dir, ['rev-parse', 'HEAD'])).trim();
   const summary = [
@@ -656,6 +654,7 @@ async function verifyTool(meta, body) {
     ...errorsInChanged.slice(0, 60).map((e) => `${e.file}:${e.line} ${e.code} ${e.message}`),
     errors.length > errorsInChanged.length ? `(${errors.length - errorsInChanged.length} pre-existing errors outside changed files ignored)` : '',
     crashed ? capOutput(out, 6000).text : '',
+    tests ? tests.summary : '',
   ]
     .filter(Boolean)
     .join('\n');
@@ -667,10 +666,37 @@ async function verifyTool(meta, body) {
     totalErrors: errors.length,
     errorsInChanged,
     changedFiles: [...changedSet],
+    tests: tests ? { ok: tests.ok, files: tests.files, pass: tests.pass, fail: tests.fail } : null,
     tree,
     head,
     log: summary,
   };
+}
+
+/** Unit tests relevant to the diff (tests/<area>/*.test.ts) via `tsx --test`. */
+async function runRelevantTests(meta, proj, changedPaths, env) {
+  const prefix = meta.depsDir === '.' ? '' : `${meta.depsDir}/`;
+  if (!fs.existsSync(path.join(proj, 'tests'))) return { ok: true, files: [], summary: 'tests: no tests/ folder' };
+  const ls = await run('rg', ['--files', '-g', '*.test.ts', '-g', '*.test.tsx', 'tests'], { cwd: proj, timeoutMs: 30_000 });
+  const existing = ls.stdout.split('\n').map((s) => s.trim().replace(/^\.\//, '')).filter(Boolean);
+  const files = selectRelevantTests(changedPaths, existing, prefix);
+  if (!files.length) return { ok: true, files: [], summary: 'tests: none relevant to the changed files' };
+  const r = await withExecSlot(() =>
+    run('npx', ['--no-install', 'tsx', '--test', ...files], { cwd: proj, env, timeoutMs: 600_000, maxOut: 400_000 }),
+  );
+  const out = `${r.stdout}\n${r.stderr}`;
+  const num = (re) => Number((out.match(re) || [])[1] || 0);
+  const pass = num(/^# pass (\d+)/m);
+  const fail = num(/^# fail (\d+)/m);
+  const ok = r.code === 0 && !r.timedOut;
+  const summary = [
+    `tests ${ok ? 'OK' : 'FAILED'}: ${files.length} file(s) · pass=${pass} fail=${fail}${r.timedOut ? ' (timeout)' : ''} in ${Math.round(r.durationMs / 1000)}s`,
+    ...files.map((f) => `  ${prefix}${f}`),
+    ok ? '' : capOutput(out, 8000).text,
+  ]
+    .filter(Boolean)
+    .join('\n');
+  return { ok, files, pass, fail, summary };
 }
 
 async function syncBaseTool(meta, body) {
@@ -707,6 +733,43 @@ async function removeWorkspace(meta) {
   await fsp.rm(metaPath(meta.workspaceId), { force: true });
   return { ok: true, removed: meta.workspaceId, branchKept: meta.branch };
 }
+
+/** Remove worktrees idle longer than maxIdleDays (branch + commits stay in the base repo). */
+async function cleanupIdleWorkspaces({ maxIdleDays = WS_IDLE_DAYS, dryRun = false } = {}) {
+  const cutoff = Date.now() - maxIdleDays * 86_400_000;
+  const removed = [];
+  const kept = [];
+  for (const f of await fsp.readdir(WS).catch(() => [])) {
+    if (!f.endsWith('.json')) continue;
+    const id = f.slice(0, -5);
+    if (!isValidWorkspaceId(id)) continue;
+    const st = await fsp.stat(metaPath(id)).catch(() => null);
+    if (!st) continue;
+    const idleDays = Math.round(((Date.now() - st.mtimeMs) / 86_400_000) * 10) / 10;
+    if (st.mtimeMs >= cutoff) {
+      kept.push({ id, idleDays });
+      continue;
+    }
+    if (dryRun) {
+      removed.push({ id, idleDays, dryRun: true });
+      continue;
+    }
+    try {
+      const meta = JSON.parse(await fsp.readFile(metaPath(id), 'utf8'));
+      await withLock(`ws:${id}`, () => removeWorkspace(meta));
+      await fsp.rm(path.join(CACHE, 'tsbuild', `${id}.tsbuildinfo`), { force: true });
+      removed.push({ id, idleDays });
+      console.log(`[anvil-runner] cleanup: removed idle workspace ${id} (${idleDays} d)`);
+    } catch (e) {
+      console.error('[anvil-runner] cleanup failed', id, e?.message || e);
+    }
+  }
+  return { maxIdleDays, removed, kept };
+}
+
+setInterval(() => {
+  cleanupIdleWorkspaces().catch((e) => console.error('[anvil-runner] cleanup', e?.message || e));
+}, 6 * 3600_000).unref();
 
 const ACTIONS = {
   status: (m) => workspaceStatus(m),
@@ -767,6 +830,9 @@ const server = http.createServer(async (req, res) => {
 
     if (url.pathname === '/v1/workspaces/ensure') {
       return send(res, 200, await ensureWorkspace(body));
+    }
+    if (url.pathname === '/v1/maintenance/cleanup') {
+      return send(res, 200, await cleanupIdleWorkspaces({ maxIdleDays: Number(body.maxIdleDays) || WS_IDLE_DAYS, dryRun: body.dryRun === true }));
     }
     const m = url.pathname.match(/^\/v1\/workspaces\/([A-Za-z0-9_-]+)\/([a-z-]+)$/);
     if (!m || !ACTIONS[m[2]]) return send(res, 404, { error: 'not found' });

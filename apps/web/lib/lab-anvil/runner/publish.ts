@@ -7,7 +7,7 @@ import {
 } from '../github';
 import { assertGitWorkspace, mergeAgentMemory, triggerContaboDeploy } from '../git-sync';
 import { evaluatePublishGateFromFiles, type PublishGateResult } from '../safety/publish-gate';
-import { readLastVerify } from '../safety/verify';
+import { readLastVerify, runWorkspaceVerify, type VerifyOutcome } from '../safety/verify';
 import { workspaceAction, type RunnerWorkspaceStatus } from './client';
 import { projectRepoUrl } from './workspace';
 
@@ -70,8 +70,32 @@ export async function publishSessionWorkspace(opts: {
   ship?: boolean;
 }) {
   const project = await assertGitWorkspace(opts.projectId);
-  const { gate, status } = await evaluateWorkspaceGate(opts);
-  if (!gate.ok) return { ok: false as const, stage: 'gate', gate };
+  let evaluated = await evaluateWorkspaceGate(opts);
+  // Publish corre o verify (tsc + testes relevantes) sobre o tree exacto que vai ser publicado.
+  let verify: VerifyOutcome | null = null;
+  if (!evaluated.verifyMatchesTree && !opts.verifyOverride && evaluated.status.changedFiles.length > 0) {
+    verify = await runWorkspaceVerify({ projectId: opts.projectId, sessionId: opts.sessionId });
+    if (verify.pending) {
+      return {
+        ok: false as const,
+        stage: 'verify',
+        gate: evaluated.gate,
+        verify,
+        error: 'Dependências do workspace ainda a instalar — tenta Publicar de novo dentro de alguns minutos.',
+      };
+    }
+    evaluated = await evaluateWorkspaceGate(opts);
+  }
+  const { gate, status } = evaluated;
+  if (!gate.ok) {
+    return {
+      ok: false as const,
+      stage: 'gate',
+      gate,
+      verify,
+      ...(verify && !verify.ok ? { error: `Verify falhou (tsc/testes):\n${verify.log.slice(-3000)}` } : {}),
+    };
+  }
 
   const title =
     opts.title?.trim() ||
@@ -154,5 +178,5 @@ export async function publishSessionWorkspace(opts: {
     },
   });
 
-  return { ok: true as const, stage: 'done', gate, sync, push, pr: { number: pr.number, url: pr.html_url }, merged, deploy };
+  return { ok: true as const, stage: 'done', gate, verify, sync, push, pr: { number: pr.number, url: pr.html_url }, merged, deploy };
 }

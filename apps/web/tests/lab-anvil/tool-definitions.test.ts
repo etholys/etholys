@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   ANVIL_AGENT_TOOLS,
+  ANVIL_PREVIEW_TOOLS,
   ANVIL_RUNNER_TOOLS,
 } from '../../lib/lab-anvil/agent/tool-definitions';
 
@@ -43,9 +44,16 @@ describe('ANVIL_RUNNER_TOOLS (git workspace)', () => {
   });
 });
 
+describe('ANVIL_PREVIEW_TOOLS (live preview, opt-in)', () => {
+  it('exposes start/status/fetch', () => {
+    assert.deepEqual(ANVIL_PREVIEW_TOOLS.map((t) => t.name).sort(), ['preview_fetch', 'preview_status', 'start_preview']);
+    assert.deepEqual(ANVIL_PREVIEW_TOOLS.find((t) => t.name === 'preview_fetch')?.input_schema.required, ['path']);
+  });
+});
+
 describe('all tool schemas', () => {
   it('are objects with descriptions and unique names', () => {
-    for (const set of [ANVIL_AGENT_TOOLS, ANVIL_RUNNER_TOOLS]) {
+    for (const set of [ANVIL_AGENT_TOOLS, [...ANVIL_RUNNER_TOOLS, ...ANVIL_PREVIEW_TOOLS]]) {
       const names = new Set<string>();
       for (const t of set) {
         assert.equal(t.input_schema.type, 'object');
