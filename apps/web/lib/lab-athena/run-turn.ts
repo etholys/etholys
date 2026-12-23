@@ -2,12 +2,18 @@ import 'server-only';
 
 import { getLlmApiKey } from '@/lib/llm-client';
 import { hasGeminiApiKey } from '@/lib/gemini-client';
+import { usageFromAnthropicResponse, usageFromGeminiMetadata, type LlmUsageSnapshot } from '@/lib/llm-usage';
 import { geminiThinkingConfig, type AssistantModel, type EffortId } from '@/lib/lab-athena/models';
+import { anthropicCachedPayload } from '@/lib/lab-athena/prompt';
 import {
   consumeAnthropicEvent,
   consumeGeminiChunk,
   effortRejected,
   explainProviderFailure,
+  mergeAnthropicUsage,
+  readGeminiUsage,
+  type AnthropicUsage,
+  type GeminiUsage,
   type StreamPiece,
 } from '@/lib/lab-athena/parse';
 
@@ -23,7 +29,7 @@ export class AthenaTurnError extends Error {
 
 type TurnMessage = { role: 'user' | 'assistant'; content: string };
 
-export async function streamAthenaCompletion(opts: {
+type TurnOpts = {
   model: AssistantModel;
   effort: EffortId;
   webSearch: boolean;
@@ -31,7 +37,11 @@ export async function streamAthenaCompletion(opts: {
   messages: TurnMessage[];
   signal?: AbortSignal;
   onPiece: (piece: StreamPiece) => void;
-}): Promise<void> {
+  /** Chamado no fim, também quando a resposta é interrompida, para o custo ficar registado. */
+  onUsage?: (usage: LlmUsageSnapshot) => void;
+};
+
+export async function streamAthenaCompletion(opts: TurnOpts): Promise<void> {
   if (!opts.messages.length) throw new AthenaTurnError('A conversa está vazia.');
   if (opts.model.provider === 'anthropic') {
     await streamAnthropic(opts);
@@ -56,28 +66,21 @@ function linkTurn(parent?: AbortSignal): { signal: AbortSignal; cancel: () => vo
   };
 }
 
-async function streamAnthropic(opts: {
-  model: AssistantModel;
-  effort: EffortId;
-  webSearch: boolean;
-  system: string;
-  messages: TurnMessage[];
-  signal?: AbortSignal;
-  onPiece: (piece: StreamPiece) => void;
-}): Promise<void> {
+async function streamAnthropic(opts: TurnOpts): Promise<void> {
   const key = getLlmApiKey();
   const linked = linkTurn(opts.signal);
   const base: Record<string, unknown> = {
     model: opts.model.id,
     max_tokens: 16384,
     stream: true,
-    system: opts.system,
-    messages: opts.messages.map((m) => ({ role: m.role, content: m.content })),
+    ...anthropicCachedPayload(opts.system, opts.messages),
   };
   if (opts.webSearch) {
     base.tools = [{ type: 'web_search_20250305', name: 'web_search', max_uses: 5 }];
   }
 
+  const usage: AnthropicUsage = {};
+  const seen = new Set<string>();
   let response: Response;
   try {
     response = await postAnthropic(key, { ...base, output_config: { effort: opts.effort } }, linked.signal);
@@ -99,7 +102,6 @@ async function streamAnthropic(opts: {
   }
 
   const tools = new Map<number, { name: string; json: string }>();
-  const seen = new Set<string>();
   await readSse(response, (raw) => {
     let event: unknown;
     try {
@@ -111,22 +113,16 @@ async function streamAnthropic(opts: {
       const message = (event as { error?: { message?: string } }).error?.message || '';
       throw new AthenaTurnError(explainProviderFailure(502, message));
     }
+    mergeAnthropicUsage(event, usage);
     for (const piece of consumeAnthropicEvent(event, tools)) emitOnce(piece, seen, opts.onPiece);
   });
   } finally {
     linked.cancel();
+    if (Object.keys(usage).length) opts.onUsage?.(usageFromAnthropicResponse(opts.model.id, usage, seen.size));
   }
 }
 
-async function streamGemini(opts: {
-  model: AssistantModel;
-  effort: EffortId;
-  webSearch: boolean;
-  system: string;
-  messages: TurnMessage[];
-  signal?: AbortSignal;
-  onPiece: (piece: StreamPiece) => void;
-}): Promise<void> {
+async function streamGemini(opts: TurnOpts): Promise<void> {
   const key = (process.env.GEMINI_API_KEY || '').trim();
   const linked = linkTurn(opts.signal);
   const generationConfig: Record<string, unknown> = { maxOutputTokens: 16384 };
@@ -143,6 +139,8 @@ async function streamGemini(opts: {
   };
   if (opts.webSearch) body.tools = [{ googleSearch: {} }];
 
+  let usage: GeminiUsage | undefined;
+  const seen = new Set<string>();
   let response: Response;
   try {
     response = await postGemini(key, opts.model.id, body, linked.signal);
@@ -164,7 +162,6 @@ async function streamGemini(opts: {
       }
     }
 
-    const seen = new Set<string>();
     await readSse(response, (raw) => {
       let event: unknown;
       try {
@@ -172,10 +169,12 @@ async function streamGemini(opts: {
       } catch {
         return;
       }
+      usage = readGeminiUsage(event) ?? usage;
       for (const piece of consumeGeminiChunk(event)) emitOnce(piece, seen, opts.onPiece);
     });
   } finally {
     linked.cancel();
+    if (usage) opts.onUsage?.(usageFromGeminiMetadata(opts.model.id, usage, seen.size));
   }
 }
 

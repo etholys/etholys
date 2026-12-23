@@ -5,7 +5,7 @@ import { hasLlmApiKey, LlmProviderError } from '@/lib/llm-client';
 import { prisma } from '@/lib/prisma';
 import { routeAthenaTurn, type AutoPick, type AutoReason } from '@/lib/lab-athena/auto-route';
 import { clampEffort, findAssistantModel, isAutoModel, resolveChatModel, resolveModelChoice } from '@/lib/lab-athena/models';
-import { buildAthenaSystemPrompt, coalesceTurns, titleFromMessage } from '@/lib/lab-athena/prompt';
+import { buildAthenaSystemPrompt, coalesceTurns, titleFromMessage, TURN_LIMITS } from '@/lib/lab-athena/prompt';
 import { AthenaTurnError, streamAthenaCompletion } from '@/lib/lab-athena/run-turn';
 
 export type AthenaSend = (event: Record<string, unknown>) => void;
@@ -106,6 +106,7 @@ export async function executeAthenaTurn(opts: {
   let text = '';
   const queries: string[] = [];
   let used: AutoPick = plan.picks[0];
+  const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, web: 0, cost: 0, seen: false };
 
   const saveAssistant = async () => {
     if (!text.trim() && queries.length === 0) return null;
@@ -117,6 +118,16 @@ export async function executeAthenaTurn(opts: {
         searchQueries: queries.length ? queries : undefined,
         modelId: used.model.id,
         effort: used.effort,
+        ...(usage.seen
+          ? {
+              inputTokens: usage.input,
+              outputTokens: usage.output,
+              cacheReadTokens: usage.cacheRead,
+              cacheWriteTokens: usage.cacheWrite,
+              webSearches: usage.web,
+              costUsd: usage.cost,
+            }
+          : {}),
       },
     });
   };
@@ -126,7 +137,6 @@ export async function executeAthenaTurn(opts: {
     projectName: project?.name,
     instructions: project?.instructions,
   });
-  const turns = coalesceTurns(history);
 
   try {
     for (let i = 0; i < plan.picks.length; i++) {
@@ -138,8 +148,17 @@ export async function executeAthenaTurn(opts: {
           effort: used.effort,
           webSearch,
           system,
-          messages: turns,
+          messages: coalesceTurns(history, TURN_LIMITS[used.model.provider]),
           signal: opts.signal,
+          onUsage: (snapshot) => {
+            usage.seen = true;
+            usage.input += snapshot.inputTokens;
+            usage.output += snapshot.outputTokens;
+            usage.cacheRead += snapshot.cacheReadTokens;
+            usage.cacheWrite += snapshot.cacheCreationTokens;
+            usage.web += snapshot.webSearchRequests;
+            usage.cost = Math.round((usage.cost + snapshot.estimatedCostUsd) * 1_000_000) / 1_000_000;
+          },
           onPiece: (piece) => {
             if (piece.type === 'text') {
               text += piece.text;
@@ -183,7 +202,18 @@ export async function executeAthenaTurn(opts: {
     chatId: chat.id,
     modelId: used.model.id,
     effort: used.effort,
+    usage: usage.seen ? usageForClient(usage) : null,
   });
+}
+
+function usageForClient(usage: { input: number; output: number; cacheRead: number; cacheWrite: number; cost: number }) {
+  return {
+    inputTokens: usage.input,
+    outputTokens: usage.output,
+    cacheReadTokens: usage.cacheRead,
+    cacheWriteTokens: usage.cacheWrite,
+    costUsd: usage.cost,
+  };
 }
 
 function planAutoTurn(opts: {

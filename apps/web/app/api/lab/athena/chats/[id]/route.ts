@@ -20,7 +20,20 @@ export async function GET(_req: Request, { params }: Ctx) {
   const messages = await prisma.labAthenaMessage.findMany({
     where: { chatId: chat.id },
     orderBy: { createdAt: 'asc' },
-    select: { id: true, role: true, content: true, searchQueries: true, modelId: true, effort: true, createdAt: true },
+    select: {
+      id: true,
+      role: true,
+      content: true,
+      searchQueries: true,
+      modelId: true,
+      effort: true,
+      inputTokens: true,
+      outputTokens: true,
+      cacheReadTokens: true,
+      cacheWriteTokens: true,
+      costUsd: true,
+      createdAt: true,
+    },
   });
   return NextResponse.json({ chat, messages });
 }

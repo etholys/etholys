@@ -40,7 +40,13 @@ A conta Claude e a conta Gemini são as mesmas chaves do resto da app (`ANTHROPI
 
 Uma continuação curta sem sinais próprios fica no modelo da resposta anterior (exceto Fable, que desce para o perfil de análise). Só entram modelos com chave na conta. Se o modelo escolhido falhar **antes** de escrever, passa para a alternativa seguinte; depois de começar a responder não troca.
 
-Cada resposta guarda `LabAthenaMessage.modelId` / `effort` e o ecrã mostra por baixo «Auto · Análise · Opus 5.5 · Alto».
+Cada resposta guarda `LabAthenaMessage.modelId` / `effort` e o ecrã mostra por baixo «Auto · Análise · Opus 5.5 · Alto · 12 mil tokens · ≈ US$ 0.041».
+
+### Custo e contexto
+
+- **Tokens e custo por resposta:** `inputTokens`, `outputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `webSearches`, `costUsd` em `LabAthenaMessage`, lidos do `usage` do stream (Claude: `message_start` + `message_delta`; Gemini: `usageMetadata`, com raciocínio contado como saída). O custo é estimado com `LLM_PRICE_TABLE` em `apps/web/lib/llm-usage.ts`; os preços das gerações 5.x e Gemini 4 são estimativas até se confirmar na faturação. Os tokens são os reais.
+- **Cache de prompt (Claude):** `cache_control: ephemeral` no system e na última mensagem. No turno seguinte o histórico entra como leitura de cache (~10% do preço). Abaixo do mínimo da API (≈1–2 mil tokens) não há cache nem custo extra. O Gemini usa a cache implícita dele.
+- **Limites do histórico** (`TURN_LIMITS` em `prompt.ts`): a mensagem atual vai inteira até 100 mil caracteres; as anteriores são cortadas a 40 mil (Claude) ou 100 mil (Gemini), com teto total de 300 mil / 800 mil caracteres — acima disso caem as trocas mais antigas.
 
 ## Dados
 

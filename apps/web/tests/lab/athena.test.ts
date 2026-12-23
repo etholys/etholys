@@ -2,8 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { routeAthenaTurn } from '../../lib/lab-athena/auto-route';
 import { clampEffort, findAssistantModel, resolveChatModel, resolveModelChoice } from '../../lib/lab-athena/models';
-import { coalesceTurns, titleFromMessage } from '../../lib/lab-athena/prompt';
-import { consumeAnthropicEvent, consumeGeminiChunk, explainProviderFailure } from '../../lib/lab-athena/parse';
+import { anthropicCachedPayload, coalesceTurns, titleFromMessage, TURN_LIMITS } from '../../lib/lab-athena/prompt';
+import {
+  consumeAnthropicEvent,
+  consumeGeminiChunk,
+  explainProviderFailure,
+  mergeAnthropicUsage,
+  readGeminiUsage,
+  type AnthropicUsage,
+} from '../../lib/lab-athena/parse';
+import { usageFromAnthropicResponse, usageFromGeminiMetadata } from '../../lib/llm-usage';
 
 test('defaults to Sonnet 5.5 at medium effort', () => {
   const choice = resolveModelChoice(undefined, undefined);
@@ -72,6 +80,71 @@ test('auto only picks providers with a key and lists fallbacks', () => {
   assert.equal(choice.model.provider, 'gemini');
   assert.ok(choice.fallbacks.every((item) => item.model.provider === 'gemini'));
   assert.ok(route('Redige um email curto ao parceiro').fallbacks.length >= 1);
+});
+
+test('Claude usage merges message_start input with message_delta output and prices the cache', () => {
+  const acc: AnthropicUsage = {};
+  mergeAnthropicUsage(
+    { type: 'message_start', message: { usage: { input_tokens: 200, cache_read_input_tokens: 10_000, cache_creation_input_tokens: 500, output_tokens: 1 } } },
+    acc,
+  );
+  mergeAnthropicUsage({ type: 'message_delta', usage: { output_tokens: 800, server_tool_use: { web_search_requests: 2 } } }, acc);
+  mergeAnthropicUsage({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, acc);
+  assert.deepEqual(acc, {
+    input_tokens: 200,
+    cache_read_input_tokens: 10_000,
+    cache_creation_input_tokens: 500,
+    output_tokens: 800,
+    server_tool_use: { web_search_requests: 2 },
+  });
+  const snap = usageFromAnthropicResponse('claude-sonnet-5-5', acc);
+  // 200×3 + 10000×0.3 + 500×3 + 800×15 por milhão + 2 pesquisas a $10/1000
+  assert.equal(snap.estimatedCostUsd, 0.0371);
+});
+
+test('Gemini usage keeps the last chunk and bills thoughts as output', () => {
+  assert.equal(readGeminiUsage({ candidates: [] }), undefined);
+  const usage = readGeminiUsage({ usageMetadata: { promptTokenCount: 1000, cachedContentTokenCount: 400, candidatesTokenCount: 100, thoughtsTokenCount: 50 } });
+  const snap = usageFromGeminiMetadata('gemini-3.8-flash', usage);
+  assert.equal(snap.inputTokens, 600);
+  assert.equal(snap.cacheReadTokens, 400);
+  assert.equal(snap.outputTokens, 150);
+  assert.ok(snap.estimatedCostUsd < usageFromAnthropicResponse('claude-sonnet-5-5', { input_tokens: 1000, output_tokens: 150 }).estimatedCostUsd);
+});
+
+test('Claude payload marks the system and the last turn for caching', () => {
+  const payload = anthropicCachedPayload('sys', [
+    { role: 'user', content: 'a' },
+    { role: 'assistant', content: 'b' },
+    { role: 'user', content: 'c' },
+  ]);
+  assert.deepEqual(payload.system, [{ type: 'text', text: 'sys', cache_control: { type: 'ephemeral' } }]);
+  assert.equal(payload.messages[0].content, 'a');
+  assert.deepEqual(payload.messages[2].content, [{ type: 'text', text: 'c', cache_control: { type: 'ephemeral' } }]);
+});
+
+test('the current message is not cut at 20k and Gemini keeps longer history', () => {
+  const doc = 'x'.repeat(60_000);
+  const turns = coalesceTurns([
+    { role: 'user', content: doc },
+    { role: 'assistant', content: 'ok' },
+    { role: 'user', content: doc },
+  ]);
+  assert.equal(turns[2].content.length, 60_000);
+  assert.equal(turns[0].content.length, TURN_LIMITS.anthropic.historyChars);
+  const gemini = coalesceTurns([{ role: 'user', content: doc }, { role: 'assistant', content: 'ok' }, { role: 'user', content: 'e?' }], TURN_LIMITS.gemini);
+  assert.equal(gemini[0].content.length, 60_000);
+});
+
+test('history over the total budget drops the oldest exchanges and still starts with the person', () => {
+  const big = 'y'.repeat(40_000);
+  const history = Array.from({ length: 20 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: big }));
+  history.push({ role: 'user', content: 'última' });
+  const turns = coalesceTurns(history);
+  const total = turns.reduce((sum, turn) => sum + turn.content.length, 0);
+  assert.ok(total <= TURN_LIMITS.anthropic.totalChars);
+  assert.equal(turns[0].role, 'user');
+  assert.equal(turns[turns.length - 1].content.endsWith('última'), true);
 });
 
 test('titles stay on one short line', () => {

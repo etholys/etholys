@@ -4434,17 +4434,25 @@ model LabAthenaChat {
 }
 
 model LabAthenaMessage {
-  id            String        @id @default(cuid())
-  chatId        String
+  id               String        @id @default(cuid())
+  chatId           String
   /// user | assistant
-  role          String
-  content       String        @db.Text
-  searchQueries Json?
+  role             String
+  content          String        @db.Text
+  searchQueries    Json?
   /// Modelo que respondeu (assistant). Em modo Auto difere de LabAthenaChat.modelId.
-  modelId       String?
-  effort        String?
-  createdAt     DateTime      @default(now())
-  chat          LabAthenaChat @relation(fields: [chatId], references: [id], onDelete: Cascade)
+  modelId          String?
+  effort           String?
+  /// Uso devolvido pela API (assistant). Entrada sem cache; cacheRead/cacheWrite à parte.
+  inputTokens      Int?
+  outputTokens     Int?
+  cacheReadTokens  Int?
+  cacheWriteTokens Int?
+  webSearches      Int?
+  /// Estimativa por lib/llm-usage.ts LLM_PRICE_TABLE
+  costUsd          Float?
+  createdAt        DateTime      @default(now())
+  chat             LabAthenaChat @relation(fields: [chatId], references: [id], onDelete: Cascade)
 
   @@index([chatId, createdAt])
 }

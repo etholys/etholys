@@ -18,6 +18,16 @@ export const LLM_PRICE_TABLE: Record<string, LlmPriceRow> = {
   'claude-opus-4-5': { inputPerMTok: 15, outputPerMTok: 75, cacheReadPerMTok: 1.5, webSearchPer1k: 10 },
   'claude-fable-5-1': { inputPerMTok: 10, outputPerMTok: 50, cacheReadPerMTok: 1, webSearchPer1k: 10 },
   'claude-haiku-4-5': { inputPerMTok: 1, outputPerMTok: 5, cacheReadPerMTok: 0.1, webSearchPer1k: 10 },
+  // Catálogo Athena (lib/lab-athena/models.ts). Estimativas por geração anterior — confirmar na faturação.
+  'claude-fable-5-2': { inputPerMTok: 10, outputPerMTok: 50, cacheReadPerMTok: 1, webSearchPer1k: 10 },
+  'claude-opus-5-5': { inputPerMTok: 15, outputPerMTok: 75, cacheReadPerMTok: 1.5, webSearchPer1k: 10 },
+  'claude-sonnet-5-5': { inputPerMTok: 3, outputPerMTok: 15, cacheReadPerMTok: 0.3, webSearchPer1k: 10 },
+  'claude-haiku-5-5': { inputPerMTok: 1, outputPerMTok: 5, cacheReadPerMTok: 0.1, webSearchPer1k: 10 },
+  'gemini-4-neon': { inputPerMTok: 2, outputPerMTok: 12, cacheReadPerMTok: 0.2, webSearchPer1k: 14 },
+  'gemini-4-hydrogen': { inputPerMTok: 1.25, outputPerMTok: 10, cacheReadPerMTok: 0.125, webSearchPer1k: 14 },
+  'gemini-4-carbon': { inputPerMTok: 0.1, outputPerMTok: 0.4, cacheReadPerMTok: 0.025, webSearchPer1k: 14 },
+  'gemini-3.8-flash': { inputPerMTok: 0.3, outputPerMTok: 2.5, cacheReadPerMTok: 0.075, webSearchPer1k: 14 },
+  'gemini-2.5-flash': { inputPerMTok: 0.3, outputPerMTok: 2.5, cacheReadPerMTok: 0.075, webSearchPer1k: 35 },
 };
 
 export type LlmUsageSnapshot = {
@@ -140,6 +150,34 @@ export function usageFromAnthropicResponse(
     cacheCreationTokens,
     webSearchRequests,
     estimatedCostUsd,
+  };
+}
+
+type GeminiUsageLike = {
+  promptTokenCount?: number;
+  candidatesTokenCount?: number;
+  thoughtsTokenCount?: number;
+  cachedContentTokenCount?: number;
+};
+
+/** promptTokenCount inclui os tokens em cache; o raciocínio (thoughts) paga como saída. */
+export function usageFromGeminiMetadata(
+  model: string,
+  usage: GeminiUsageLike | undefined,
+  searchQueryCount = 0,
+): LlmUsageSnapshot {
+  const cacheReadTokens = Math.max(0, usage?.cachedContentTokenCount ?? 0);
+  const inputTokens = Math.max(0, (usage?.promptTokenCount ?? 0) - cacheReadTokens);
+  const outputTokens = Math.max(0, (usage?.candidatesTokenCount ?? 0) + (usage?.thoughtsTokenCount ?? 0));
+  const webSearchRequests = Math.max(0, searchQueryCount);
+  return {
+    model,
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    cacheCreationTokens: 0,
+    webSearchRequests,
+    estimatedCostUsd: estimateLlmCostUsd({ model, inputTokens, outputTokens, cacheReadTokens, webSearchRequests }),
   };
 }
 

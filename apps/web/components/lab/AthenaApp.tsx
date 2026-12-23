@@ -45,9 +45,18 @@ type Msg = {
   modelId?: string | null;
   effort?: string | null;
   reason?: AutoReason | null;
+  usage?: Usage | null;
 };
 
-type StoredMessage = {
+type Usage = {
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cacheReadTokens: number | null;
+  cacheWriteTokens: number | null;
+  costUsd: number | null;
+};
+
+type StoredMessage = Partial<Usage> & {
   id: string;
   role: string;
   content: string;
@@ -301,6 +310,16 @@ export default function AthenaApp() {
         searchQueries: asQueries(message.searchQueries),
         modelId: message.modelId,
         effort: message.effort,
+        usage:
+          typeof message.costUsd === 'number'
+            ? {
+                inputTokens: message.inputTokens ?? null,
+                outputTokens: message.outputTokens ?? null,
+                cacheReadTokens: message.cacheReadTokens ?? null,
+                cacheWriteTokens: message.cacheWriteTokens ?? null,
+                costUsd: message.costUsd,
+              }
+            : null,
       })),
     );
     if (isAutoModel(chat.modelId)) {
@@ -381,7 +400,8 @@ export default function AthenaApp() {
         }
         if (event.type === 'done' && typeof event.messageId === 'string') {
           const messageId = event.messageId;
-          setMessages((prev) => prev.map((message) => (message.id === pending ? { ...message, id: messageId } : message)));
+          const usage = event.usage && typeof event.usage === 'object' ? (event.usage as Usage) : null;
+          setMessages((prev) => prev.map((message) => (message.id === pending ? { ...message, id: messageId, usage } : message)));
         }
         if (event.type === 'error' && typeof event.message === 'string') {
           setError(event.message);
@@ -845,12 +865,27 @@ function AnswerCaption({ message, locale }: { message: Msg; locale: Locale }) {
   const used = findAssistantModel(message.modelId);
   if (!used) return null;
   const effort = message.effort && message.effort in EFFORT_LABELS ? EFFORT_LABELS[message.effort as EffortId][locale] : null;
+  const usage = message.usage;
+  const input = (usage?.inputTokens ?? 0) + (usage?.cacheReadTokens ?? 0) + (usage?.cacheWriteTokens ?? 0);
+  const tokens = input + (usage?.outputTokens ?? 0);
+  const intlLocale = locale === 'pt' ? 'pt-PT' : locale === 'es' ? 'es-ES' : 'en-US';
+  const count = new Intl.NumberFormat(intlLocale, { notation: 'compact', maximumFractionDigits: 1 });
   const parts = [
     message.reason ? `Auto · ${AUTO_REASON_LABELS[message.reason][locale]}` : null,
     used.label,
     effort,
+    usage && tokens ? `${count.format(tokens)} tokens` : null,
+    usage?.costUsd != null ? `≈ US$ ${usage.costUsd < 0.01 ? usage.costUsd.toFixed(4) : usage.costUsd.toFixed(3)}` : null,
   ].filter(Boolean);
-  return <p className="mt-1.5 text-[11px] text-[#8d887e]">{parts.join(' · ')}</p>;
+  const cached = usage && input ? Math.round(((usage.cacheReadTokens ?? 0) / input) * 100) : 0;
+  const detail = usage
+    ? `in ${usage.inputTokens ?? 0} · cache ${usage.cacheReadTokens ?? 0} (${cached}%) · cache write ${usage.cacheWriteTokens ?? 0} · out ${usage.outputTokens ?? 0}`
+    : undefined;
+  return (
+    <p className="mt-1.5 text-[11px] text-[#8d887e]" title={detail}>
+      {parts.join(' · ')}
+    </p>
+  );
 }
 
 function ModelGroup({

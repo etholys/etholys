@@ -71,6 +71,51 @@ export function consumeGeminiChunk(chunk: unknown): StreamPiece[] {
   return pieces;
 }
 
+export type AnthropicUsage = {
+  input_tokens?: number;
+  output_tokens?: number;
+  cache_read_input_tokens?: number;
+  cache_creation_input_tokens?: number;
+  server_tool_use?: { web_search_requests?: number };
+};
+
+const ANTHROPIC_USAGE_KEYS = [
+  'input_tokens',
+  'output_tokens',
+  'cache_read_input_tokens',
+  'cache_creation_input_tokens',
+] as const;
+
+/** message_start traz a entrada; message_delta traz a saída acumulada. Fica o maior valor visto. */
+export function mergeAnthropicUsage(event: unknown, acc: AnthropicUsage): void {
+  if (!event || typeof event !== 'object') return;
+  const row = event as { type?: string; message?: { usage?: AnthropicUsage }; usage?: AnthropicUsage };
+  const usage = row.type === 'message_start' ? row.message?.usage : row.type === 'message_delta' ? row.usage : undefined;
+  if (!usage) return;
+  for (const key of ANTHROPIC_USAGE_KEYS) {
+    const value = usage[key];
+    if (typeof value === 'number') acc[key] = Math.max(acc[key] ?? 0, value);
+  }
+  const web = usage.server_tool_use?.web_search_requests;
+  if (typeof web === 'number') {
+    acc.server_tool_use = { web_search_requests: Math.max(acc.server_tool_use?.web_search_requests ?? 0, web) };
+  }
+}
+
+export type GeminiUsage = {
+  promptTokenCount?: number;
+  candidatesTokenCount?: number;
+  thoughtsTokenCount?: number;
+  cachedContentTokenCount?: number;
+};
+
+/** Cada chunk traz o total acumulado; o último vence. */
+export function readGeminiUsage(chunk: unknown): GeminiUsage | undefined {
+  if (!chunk || typeof chunk !== 'object') return undefined;
+  const usage = (chunk as { usageMetadata?: GeminiUsage }).usageMetadata;
+  return usage && typeof usage === 'object' ? usage : undefined;
+}
+
 export function explainProviderFailure(status: number, body: string): string {
   const text = body.slice(0, 800);
   if (/credit balance|insufficient.?quota|billing|payment required|purchase credits/i.test(text)) {

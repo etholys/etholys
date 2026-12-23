@@ -35,19 +35,55 @@ export function buildAthenaSystemPrompt(opts: {
   return lines.join('\n\n');
 }
 
+/**
+ * Dois pontos de cache: o system (fixo por projeto) e a última mensagem. No turno seguinte a API
+ * reencontra o prefixo anterior e cobra o histórico a ~10% do preço de entrada.
+ */
+export function anthropicCachedPayload(system: string, messages: Array<{ role: 'user' | 'assistant'; content: string }>) {
+  const ephemeral = { type: 'ephemeral' as const };
+  return {
+    system: [{ type: 'text', text: system, cache_control: ephemeral }],
+    messages: messages.map((m, i) =>
+      i === messages.length - 1
+        ? { role: m.role, content: [{ type: 'text', text: m.content, cache_control: ephemeral }] }
+        : { role: m.role, content: m.content },
+    ),
+  };
+}
+
+export type TurnLimits = {
+  /** A mensagem atual vai inteira até este limite (a API já recusa acima de 100 mil). */
+  lastChars: number;
+  /** Cada mensagem anterior é cortada aqui. */
+  historyChars: number;
+  /** Acima disto caem as trocas mais antigas. */
+  totalChars: number;
+};
+
+/** O Gemini aguenta e cobra menos contexto longo; o Claude reaproveita o histórico pela cache. */
+export const TURN_LIMITS: Record<'anthropic' | 'gemini', TurnLimits> = {
+  anthropic: { lastChars: 100_000, historyChars: 40_000, totalChars: 300_000 },
+  gemini: { lastChars: 100_000, historyChars: 100_000, totalChars: 800_000 },
+};
+
 export function coalesceTurns(
   messages: Array<{ role: string; content: string }>,
+  limits: TurnLimits = TURN_LIMITS.anthropic,
 ): Array<{ role: 'user' | 'assistant'; content: string }> {
-  const out: Array<{ role: 'user' | 'assistant'; content: string }> = [];
-  for (const message of messages) {
+  let out: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+  messages.forEach((message, index) => {
     const role = message.role === 'assistant' ? 'assistant' : message.role === 'user' ? 'user' : null;
-    if (!role) continue;
-    const text = message.content.trim().slice(0, 20_000);
-    if (!text) continue;
+    if (!role) return;
+    const cap = index === messages.length - 1 ? limits.lastChars : limits.historyChars;
+    const text = message.content.trim().slice(0, cap);
+    if (!text) return;
     const prev = out[out.length - 1];
     if (prev && prev.role === role) prev.content = `${prev.content}\n\n${text}`;
     else out.push({ role, content: text });
-  }
+  });
+  out = out.slice(-40);
+  let total = out.reduce((sum, turn) => sum + turn.content.length, 0);
+  while (out.length > 1 && total > limits.totalChars) total -= out.shift()!.content.length;
   while (out[0]?.role === 'assistant') out.shift();
-  return out.slice(-40);
+  return out;
 }
