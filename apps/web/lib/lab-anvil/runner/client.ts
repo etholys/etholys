@@ -100,7 +100,12 @@ export async function runnerCall<T>(
   try {
     res = await fetch(`${cfg.url}${path}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.secret}` },
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${cfg.secret}`,
+        // Headers chegam já e o runner manda espaços — o fetch do Node corta respostas sem headers aos 300 s.
+        'x-anvil-keepalive': '1',
+      },
       body: JSON.stringify(body),
       signal: runnerSignal(timeoutMs, signal),
       cache: 'no-store',
@@ -109,6 +114,15 @@ export async function runnerCall<T>(
     if (signal?.aborted) throw new RunnerError('cancelado pelo utilizador', 499);
     throw new RunnerError(`runner inacessível: ${e instanceof Error ? e.message : String(e)}`, 503);
   }
+  const unwrapped = await readRunnerBody(res, signal);
+  if (unwrapped.status >= 400) {
+    const msg = (unwrapped.data as { error?: string })?.error || `runner ${unwrapped.status}`;
+    throw new RunnerError(msg, unwrapped.status);
+  }
+  return unwrapped.data as T;
+}
+
+async function readRunnerBody(res: Response, signal?: AbortSignal): Promise<{ status: number; data: unknown }> {
   let text: string;
   try {
     text = await res.text();
@@ -120,13 +134,11 @@ export async function runnerCall<T>(
   try {
     data = JSON.parse(text);
   } catch {
-    throw new RunnerError(`runner respondeu não-JSON (${res.status}): ${text.slice(0, 200)}`, 502);
+    throw new RunnerError(`runner respondeu não-JSON (${res.status}): ${text.trim().slice(0, 200)}`, 502);
   }
-  if (!res.ok) {
-    const msg = (data as { error?: string })?.error || `runner ${res.status}`;
-    throw new RunnerError(msg, res.status);
-  }
-  return data as T;
+  const env = data as { __anvil?: number; status?: number; body?: unknown };
+  if (res.ok && env && env.__anvil === 1 && typeof env.status === 'number') return { status: env.status, data: env.body };
+  return { status: res.status, data };
 }
 
 export function workspaceAction<T>(
