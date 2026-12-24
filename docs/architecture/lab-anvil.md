@@ -281,3 +281,4 @@ Subir/actualizar só o runner: `cd /opt/etholys/infra && docker compose -f docke
 - Serviço: `anvil-contabo-deploy.service` → `scripts/anvil-contabo-deploy-webhook.py` em `0.0.0.0:8791`
 - UFW: só `172.16.0.0/12` → `:8791` (não expor à internet)
 - Fluxo UI: Sync → chat/edita → **Abrir PR** → merge → **Ship** (dispara `deploy-forge-web.sh`)
+<!-- anvil e2e F5e 2026-12-24 -->
