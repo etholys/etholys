@@ -14,7 +14,7 @@ import { createRequire } from 'node:module';
 import { isValidWorkspaceId, capOutput } from './lib/paths.mjs';
 import { lockKey, schemaSha } from './lib/deps.mjs';
 import { acquireHeavy, heavyHolder, prodBuildActive } from './lib/heavy-lock.mjs';
-import { BUILD_STEPS, buildProgress, countRsyncChanges, parseBuildLine, tunedNextConfig } from './lib/preview-build.mjs';
+import { BUILD_STEPS, buildProgress, countRsyncChanges, parseBuildLine, stripAnsi, tunedNextConfig, upstreamHostHeaders } from './lib/preview-build.mjs';
 import {
   isPreviewNoise,
   parseCookies,
@@ -47,7 +47,7 @@ const BUILD_HEAP_MB = Number(process.env.ANVIL_PREVIEW_BUILD_HEAP_MB || 2048);
 const RUN_HEAP_MB = Number(process.env.ANVIL_PREVIEW_RUN_HEAP_MB || 1024);
 // Host must keep this much free while a preview builds; the build is refused / killed below it.
 const BUILD_FLOOR_MB = Number(process.env.ANVIL_PREVIEW_BUILD_FLOOR_MB || 1500);
-const BUILD_PEAK_MB = Number(process.env.ANVIL_PREVIEW_BUILD_PEAK_MB || 2600);
+const BUILD_PEAK_MB = Number(process.env.ANVIL_PREVIEW_BUILD_PEAK_MB || 3000);
 const BUILD_TIMEOUT_MS = 30 * 60_000;
 const FONTS_MOCK = '/app/preview-fonts.cjs';
 const LOGIN_EMAIL = process.env.ANVIL_PREVIEW_LOGIN_EMAIL || 'preview@anvil.etholys.dev';
@@ -110,10 +110,42 @@ async function mintPreviewSession() {
   try {
     const req = createRequire(path.join(state.app, 'package.json'));
     const { encode } = req('next-auth/jwt');
+    const now = Date.now();
+    // Same resolved scope claims the app's jwt callback gives a company admin: without them the
+    // middleware's /api/internal/*-scope self-fetches recurse through the middleware itself.
     return await encode({
       secret: NEXTAUTH_SECRET,
       maxAge: COOKIE_TTL_SEC,
-      token: { sub: state.loginUserId, id: state.loginUserId, email: LOGIN_EMAIL, name: 'ANVIL Preview', role: 'ADMIN', locale: 'pt' },
+      token: {
+        sub: state.loginUserId,
+        id: state.loginUserId,
+        email: LOGIN_EMAIL,
+        name: 'ANVIL Preview',
+        role: 'ADMIN',
+        locale: 'pt',
+        forgeAccessMode: 'organization',
+        allowedCourseIds: [],
+        forgeHomePath: '/hub',
+        forgeScopeCheckedAt: now,
+        workspaceAccessMode: 'full',
+        allowedSystems: [],
+        allowedTools: [],
+        workspaceHomePath: '/hub',
+        platformAdmin: false,
+        workspaceScopeCheckedAt: now,
+        studioAccessMode: 'member',
+        studioTargets: [],
+        studioHomePath: '/hub/studio',
+        studioScopeCheckedAt: now,
+        siepAccessMode: 'organization',
+        allowedProjectIds: [],
+        siepHomePath: '/hub',
+        siepScopeCheckedAt: now,
+        workAccessMode: 'member',
+        workFolderIds: [],
+        workHomePath: '/hub/work',
+        workScopeCheckedAt: now,
+      },
     });
   } catch (e) {
     log(`auto-login unavailable: ${e?.message || e}`);
@@ -123,7 +155,7 @@ async function mintPreviewSession() {
 
 function log(line) {
   const ts = new Date().toISOString().slice(11, 19);
-  for (const l of String(line).split('\n')) {
+  for (const l of stripAnsi(line).split('\n')) {
     if (!l.trim()) continue;
     state.log.push(`${ts} ${l.slice(0, 600)}`);
   }
@@ -584,7 +616,7 @@ function runNextBuild({ key, schema, gen }) {
   });
   state.child = child;
   const onData = (d) => {
-    for (const line of String(d).split('\n')) parseBuildLine(line, state.build);
+    for (const line of stripAnsi(d).split(/[\r\n]+/)) parseBuildLine(line, state.build);
     log(String(d));
   };
   child.stdout.on('data', onData);
@@ -680,7 +712,7 @@ async function startServer(gen) {
 
 function localFetch(p, timeoutMs = 120_000, cookie = '') {
   return new Promise((resolve, reject) => {
-    const headers = { host: new URL(PUBLIC_ORIGIN).host, 'x-forwarded-proto': 'http' };
+    const headers = { ...upstreamHostHeaders(state.mode, new URL(PUBLIC_ORIGIN).host, APP_PORT), 'x-forwarded-proto': 'http' };
     if (cookie) headers.cookie = cookie;
     const req = http.request(
       { host: '127.0.0.1', port: APP_PORT, method: 'GET', path: p, headers },
@@ -881,7 +913,12 @@ const proxy = http.createServer(async (req, res) => {
   state.lastActivityAt = Date.now();
   // `next dev` keeps its own host (localhost:3101) in nextUrl.origin; with proto https the
   // middleware's self-fetches (/api/internal/*-scope) hit TLS on a plain-HTTP port.
-  const headers = { ...req.headers, cookie: stripCookie(req.headers.cookie, COOKIE), 'x-forwarded-proto': 'http' };
+  const headers = {
+    ...req.headers,
+    ...upstreamHostHeaders(state.mode, req.headers.host || new URL(PUBLIC_ORIGIN).host, APP_PORT),
+    cookie: stripCookie(req.headers.cookie, COOKIE),
+    'x-forwarded-proto': 'http',
+  };
   if (!headers.cookie) delete headers.cookie;
   const up = http.request({ host: '127.0.0.1', port: APP_PORT, method: req.method, path: req.url, headers }, (ur) => {
     res.writeHead(ur.statusCode || 502, withPreviewHeaders(ur.headers, isHttps(req)));
@@ -902,11 +939,15 @@ proxy.on('upgrade', (req, socket, head) => {
   }
   const upstream = net.connect(APP_PORT, '127.0.0.1', () => {
     const lines = [`${req.method} ${req.url} HTTP/1.1`];
+    const hostHeaders = upstreamHostHeaders(state.mode, req.headers.host || new URL(PUBLIC_ORIGIN).host, APP_PORT);
     for (let i = 0; i < req.rawHeaders.length; i += 2) {
       const k = req.rawHeaders[i];
-      const v = k.toLowerCase() === 'cookie' ? stripCookie(req.rawHeaders[i + 1], COOKIE) : req.rawHeaders[i + 1];
+      const lk = k.toLowerCase();
+      if (lk === 'x-forwarded-host') continue;
+      const v = lk === 'cookie' ? stripCookie(req.rawHeaders[i + 1], COOKIE) : lk === 'host' ? hostHeaders.host : req.rawHeaders[i + 1];
       if (v) lines.push(`${k}: ${v}`);
     }
+    if (hostHeaders['x-forwarded-host']) lines.push(`X-Forwarded-Host: ${hostHeaders['x-forwarded-host']}`);
     upstream.write(lines.join('\r\n') + '\r\n\r\n');
     if (head?.length) upstream.write(head);
     upstream.pipe(socket);

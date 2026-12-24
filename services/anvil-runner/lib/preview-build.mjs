@@ -13,6 +13,21 @@ export const BUILD_STEPS = {
 // Share of the total build time each step usually takes (measured on the Contabo host).
 const STEP_SPAN = { compile: [0, 0.8], collect: [0.8, 0.88], static: [0.88, 0.97], finalize: [0.97, 1] };
 
+export function stripAnsi(s) {
+  // eslint-disable-next-line no-control-regex
+  return String(s).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+}
+
+/**
+ * `next start` derives req.nextUrl's host from the Host header, and the preview network cannot
+ * resolve the public hostname: the middleware's self-fetches (/api/internal/*-scope) would hang.
+ * Upstream gets Host = the local listen address; x-forwarded-host keeps the public host for
+ * Next's server-action origin check. `next dev` (mode dev) keeps the original Host.
+ */
+export function upstreamHostHeaders(mode, publicHost, appPort) {
+  return mode === 'build' ? { host: `127.0.0.1:${appPort}`, 'x-forwarded-host': publicHost } : { host: publicHost };
+}
+
 /** Update build progress from one line of `next build` output. Returns true when it changed. */
 export function parseBuildLine(line, build) {
   const s = String(line);

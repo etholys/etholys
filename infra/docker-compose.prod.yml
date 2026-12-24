@@ -99,8 +99,8 @@ services:
       ANVIL_PREVIEW_DATABASE_URL: postgresql://preview@anvil-preview-db:5432/etholys_preview
     volumes:
       - anvil_runner_data:/data
-    mem_limit: 3072m
-    memswap_limit: 3584m
+    mem_limit: 3584m
+    memswap_limit: 4096m
     cpus: 1.5
     cpu_shares: 256
     pids_limit: 768

@@ -5,7 +5,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { describe, it } from 'node:test';
 import { acquireHeavy, heavyHolder, prodBuildActive } from '../lib/heavy-lock.mjs';
-import { buildProgress, countRsyncChanges, parseBuildLine, tunedNextConfig } from '../lib/preview-build.mjs';
+import { buildProgress, countRsyncChanges, parseBuildLine, stripAnsi, tunedNextConfig, upstreamHostHeaders } from '../lib/preview-build.mjs';
 
 const require = createRequire(import.meta.url);
 
@@ -23,6 +23,20 @@ describe('next build progress', () => {
     parseBuildLine('   Finalizing page optimization ...', b);
     assert.equal(b.step, 'finalize');
     assert.equal(parseBuildLine('random line', b), false);
+  });
+  it('parses coloured output once ANSI codes are stripped', () => {
+    const b = { step: 'compile' };
+    const raw = '\x1b[32m\x1b[1m✓\x1b[22m\x1b[39m Compiled\x1b[0m successfully';
+    assert.equal(stripAnsi(raw), '✓ Compiled successfully');
+    assert.equal(parseBuildLine(stripAnsi(raw), b), true);
+    assert.equal(b.step, 'collect');
+  });
+  it('sends the local Host upstream only for next start', () => {
+    assert.deepEqual(upstreamHostHeaders('build', 'preview.example.io', 3101), {
+      host: '127.0.0.1:3101',
+      'x-forwarded-host': 'preview.example.io',
+    });
+    assert.deepEqual(upstreamHostHeaders('dev', 'preview.example.io', 3101), { host: 'preview.example.io' });
   });
   it('estimates progress and ETA from the expected duration', () => {
     const now = 1_000_000;
