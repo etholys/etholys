@@ -159,7 +159,10 @@ async function executeRunnerTool(
       case 'get_workspace_status':
         return JSON.stringify(await workspaceAction(ws, 'status'));
       case 'start_preview': {
-        const out = await startSessionPreview(ws, { restart: input.restart === true });
+        const out = await startSessionPreview(ws, {
+          restart: input.restart === true,
+          mode: input.mode === 'dev' ? 'dev' : 'build',
+        });
         if (out.depsPending) {
           return JSON.stringify({
             phase: 'waiting_deps',
@@ -167,12 +170,15 @@ async function executeRunnerTool(
           });
         }
         const v = previewViewForSession(out.status!, ws);
-        return JSON.stringify({ phase: v.phase, error: v.error, logTail: v.logTail.slice(-1500) });
+        return JSON.stringify({ phase: v.phase, mode: v.mode, build: v.build, error: v.error, logTail: v.logTail.slice(-1500) });
       }
       case 'preview_status': {
         const v = previewViewForSession(await previewStatus(), ws);
         return JSON.stringify({
           phase: v.phase,
+          mode: v.mode,
+          build: v.build,
+          lastBuild: v.metrics,
           otherSessionActive: v.otherSessionActive,
           stopReason: v.stopReason,
           error: v.error,

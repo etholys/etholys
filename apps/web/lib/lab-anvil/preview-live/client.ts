@@ -5,8 +5,38 @@
 import { handshakeToken, previewOpenUrl } from './gate-token';
 import { RunnerError, workspaceAction, type RunnerWorkspaceStatus } from '../runner/client';
 
+export type PreviewMode = 'build' | 'dev';
+
+export type PreviewBuildProgress = {
+  step: 'sync' | 'waiting' | 'compile' | 'collect' | 'static' | 'finalize' | 'start';
+  label: string;
+  pages: { done: number; total: number } | null;
+  startedAt: number | null;
+  expectedSec: number | null;
+  warm: boolean;
+  reused: boolean;
+  waitReason: string | null;
+  progress: number;
+  elapsedSec: number;
+  etaSec: number | null;
+  overdue?: boolean;
+};
+
+export type PreviewBuildMetrics = {
+  buildSec: number;
+  warm: boolean;
+  peakMb: number;
+  minHostAvailMb: number | null;
+  runMb: number | null;
+  at: string;
+  reused?: boolean;
+};
+
 export type PreviewStatus = {
-  phase: 'idle' | 'preparing' | 'starting' | 'running' | 'error';
+  phase: 'idle' | 'preparing' | 'waiting' | 'building' | 'starting' | 'running' | 'error';
+  mode?: PreviewMode;
+  build?: PreviewBuildProgress | null;
+  metrics?: PreviewBuildMetrics | null;
   workspaceId: string | null;
   startedAt: string | null;
   readyAt: string | null;
@@ -16,7 +46,13 @@ export type PreviewStatus = {
   error: string | null;
   publicOrigin: string;
   login: { email: string; password: string };
-  memory: { hostAvailableMb: number | null; containerMb: number | null; minHostAvailableMb: number };
+  memory: {
+    hostAvailableMb: number | null;
+    containerMb: number | null;
+    minHostAvailableMb: number;
+    buildFloorMb?: number;
+    buildNeedMb?: number;
+  };
   errors: string[];
   logTail: string;
 };
@@ -77,7 +113,7 @@ export function previewStatus(): Promise<PreviewStatus> {
  */
 export async function startSessionPreview(
   sessionId: string,
-  opts: { resetDb?: boolean; restart?: boolean } = {},
+  opts: { resetDb?: boolean; restart?: boolean; rebuild?: boolean; mode?: PreviewMode } = {},
 ): Promise<{ status?: PreviewStatus; depsPending?: string }> {
   const ws = await workspaceAction<RunnerWorkspaceStatus>(sessionId, 'status');
   if (ws.deps?.state !== 'ready') {
@@ -88,6 +124,8 @@ export async function startSessionPreview(
     workspaceId: sessionId,
     resetDb: opts.resetDb === true,
     restart: opts.restart === true,
+    rebuild: opts.rebuild === true,
+    mode: opts.mode === 'dev' ? 'dev' : 'build',
   });
   return { status };
 }
@@ -120,6 +158,9 @@ export function previewViewForSession(status: PreviewStatus, sessionId: string) 
   const mine = status.workspaceId === sessionId;
   return {
     phase: mine ? status.phase : 'idle',
+    mode: mine ? (status.mode ?? 'dev') : null,
+    build: mine ? (status.build ?? null) : null,
+    metrics: status.metrics ?? null,
     otherSessionActive: !mine && status.phase !== 'idle',
     startedAt: mine ? status.startedAt : null,
     readyAt: mine ? status.readyAt : null,

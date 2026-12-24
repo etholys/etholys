@@ -121,7 +121,7 @@ ${changed}
 - Do not run git push, git reset --hard, force operations, or rewrite history — publishing is done by the owner from the Publicar tab. Local commits are fine but not required (work is auto-committed on publish).
 ${
   opts.preview
-    ? '- Never start servers with run_command (next dev, etc.). For UI/API changes use start_preview → preview_status (wait for phase=running) → preview_fetch on the pages/routes you touched, fix compile/runtime errors, and tell the user to check the Preview tab. Previews use a disposable staging database with demo data only.'
+    ? '- Never start servers with run_command (next dev, next build, etc.). For UI/API changes, run_verify first, then start_preview (production build of the whole app, several minutes) → preview_status about once a minute until phase=running → preview_fetch on the pages/routes you touched, fix errors, and tell the user to check the Preview tab. Previews use a disposable staging database with demo data only.'
     : '- Do not start long-running servers (next dev, etc.); commands time out.'
 }
 - Respect product rules in AGENTS.md (e.g. CHORUS naming, FORGE structure) — read it when touching those areas.

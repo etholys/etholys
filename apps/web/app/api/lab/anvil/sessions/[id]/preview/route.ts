@@ -62,7 +62,10 @@ export async function GET(req: Request, ctx: Ctx) {
   }
 }
 
-/** POST — { action: 'start' | 'restart' | 'stop', resetDb? } (membros com acesso ao projeto). */
+/**
+ * POST — { action: 'start' | 'restart' | 'stop', mode?: 'build' | 'dev', rebuild?, resetDb? }
+ * (membros com acesso ao projeto). `build` (defeito) = next build + next start; `dev` = next dev.
+ */
 export async function POST(req: Request, ctx: Ctx) {
   const r = await load(ctx);
   if ('error' in r) return r.error;
@@ -83,6 +86,8 @@ export async function POST(req: Request, ctx: Ctx) {
           const out = await startSessionPreview(session.id, {
             resetDb: body.resetDb === true && access.isOwner,
             restart: body.action === 'restart',
+            rebuild: body.rebuild === true,
+            mode: body.mode === 'dev' ? 'dev' : 'build',
           });
           if (out.depsPending) return { status: 202, body: { depsPending: out.depsPending } };
           return { status: 200, body: { preview: previewViewForSession(out.status!, session.id) } };

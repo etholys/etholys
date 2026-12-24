@@ -6,6 +6,7 @@ import { useParams } from 'next/navigation';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
 import { postLongJson, readSse } from '@/lib/lab-anvil/client-fetch';
+import { lastTurnTodos, type TodoItem } from '@/lib/lab-anvil/agent/todos';
 import {
   Hammer,
   Send,
@@ -32,7 +33,7 @@ import {
 
 const AnvilTerminal = dynamic(() => import('./anvil-terminal'), { ssr: false });
 
-type Todo = { content: string; status: 'pending' | 'in_progress' | 'completed' | 'cancelled' };
+type Todo = TodoItem;
 
 function isFileWorkspace(kind: string | undefined): boolean {
   return kind === 'sandbox' || kind === 'etholys_monorepo' || kind === 'external_repo';
@@ -64,8 +65,30 @@ function appendTextDelta(steps: LiveStep[], iteration: number, text: string): Li
   return [...steps, { id, kind: 'text', text, streaming: true }];
 }
 
+type PreviewMode = 'build' | 'dev';
+
+function fmtDuration(sec: number): string {
+  const s = Math.max(0, Math.round(sec));
+  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${String(s % 60).padStart(2, '0')}s`;
+}
+
 type PreviewView = {
-  phase: 'idle' | 'preparing' | 'starting' | 'running' | 'error';
+  phase: 'idle' | 'preparing' | 'waiting' | 'building' | 'starting' | 'running' | 'error';
+  mode: PreviewMode | null;
+  build: {
+    step: string;
+    label: string;
+    pages: { done: number; total: number } | null;
+    startedAt: number | null;
+    warm: boolean;
+    reused: boolean;
+    waitReason: string | null;
+    progress: number;
+    elapsedSec: number;
+    etaSec: number | null;
+    overdue?: boolean;
+  } | null;
+  metrics: { buildSec: number; warm: boolean; peakMb: number; minHostAvailMb: number | null; runMb: number | null; reused?: boolean } | null;
   otherSessionActive: boolean;
   startedAt: string | null;
   readyAt: string | null;
@@ -224,6 +247,7 @@ export default function AnvilProjectPage() {
   const [previewBusy, setPreviewBusy] = useState(false);
   const [previewFrame, setPreviewFrame] = useState<string | null>(null);
   const [previewPath, setPreviewPath] = useState('/');
+  const [previewMode, setPreviewMode] = useState<PreviewMode>('build');
   const [gitBusy, setGitBusy] = useState<'sync' | 'pr' | 'ship' | 'verify' | 'publish' | null>(null);
   const [verifyLog, setVerifyLog] = useState('');
   const [verifyOk, setVerifyOk] = useState<boolean | null>(null);
@@ -291,8 +315,7 @@ export default function AnvilProjectPage() {
     const msgs: Message[] = data.session.messages || [];
     setSessionId(id);
     setMessages(msgs);
-    const lastTodos = [...msgs].reverse().find((m) => m.role === 'tool' && Array.isArray(m.metaJson?.todos));
-    setTodos(lastTodos?.metaJson?.todos || []);
+    setTodos(lastTurnTodos(msgs));
     // Turno sem resposta final e já sem loop no servidor ⇒ foi interrompido (ex.: reinício do web).
     const last = msgs[msgs.length - 1];
     setInterrupted(!data.running && !!last && last.role !== 'assistant' && last.metaJson?.toolName !== 'undo');
@@ -689,6 +712,7 @@ export default function AnvilProjectPage() {
     ]);
 
     setLiveSteps([]);
+    setTodos([]);
     try {
       const res = await fetch(`/api/lab/anvil/sessions/${sid}/messages/stream`, {
         method: 'POST',
@@ -765,6 +789,7 @@ export default function AnvilProjectPage() {
       return null;
     }
     setLivePreview((prev) => ({ enabled: !!data.enabled, preview: data.preview, depsPending: prev?.depsPending }));
+    if (data.preview?.mode && data.preview.phase !== 'idle') setPreviewMode(data.preview.mode);
     return data as { enabled: boolean; preview?: PreviewView; openUrl?: string | null };
   }, []);
 
@@ -775,7 +800,7 @@ export default function AnvilProjectPage() {
     try {
       const { ok, data } = await postLongJson<{ preview?: PreviewView; depsPending?: string }>(
         `/api/lab/anvil/sessions/${sessionId}/preview`,
-        { action },
+        { action, mode: previewMode },
       );
       if (!ok) {
         setError(data.error || 'Erro no preview');
@@ -824,7 +849,10 @@ export default function AnvilProjectPage() {
 
   // Preview: estado ao abrir o separador + polling enquanto prepara/compila.
   const previewPhase = livePreview?.preview?.phase;
-  const previewWaiting = previewPhase === 'preparing' || previewPhase === 'starting';
+  const previewWaiting =
+    previewPhase === 'preparing' || previewPhase === 'waiting' || previewPhase === 'building' || previewPhase === 'starting';
+  const previewBuild = livePreview?.preview?.build;
+  const previewMetrics = livePreview?.preview?.metrics;
   useEffect(() => {
     if (tab !== 'preview' || !sessionId) return;
     let cancelled = false;
@@ -836,7 +864,7 @@ export default function AnvilProjectPage() {
       }
     };
     tick();
-    const iv = previewWaiting ? setInterval(tick, 4000) : null;
+    const iv = previewWaiting ? setInterval(tick, 3000) : null;
     return () => {
       cancelled = true;
       if (iv) clearInterval(iv);
@@ -1619,7 +1647,27 @@ export default function AnvilProjectPage() {
                     {livePreview?.depsPending ? 'deps' : previewPhase || '…'}
                   </span>
                 </h3>
-                <div className="flex gap-2 flex-wrap">
+                <div className="flex gap-2 flex-wrap items-center">
+                  <div className="flex rounded-lg border border-slate-700 overflow-hidden text-[11px]">
+                    {(
+                      [
+                        ['build', t('App completa (build)', 'App completa (build)', 'Full app (build)')],
+                        ['dev', t('Rápido (dev)', 'Rápido (dev)', 'Fast (dev)')],
+                      ] as const
+                    ).map(([m, label]) => (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => setPreviewMode(m)}
+                        disabled={previewBusy}
+                        className={`px-2.5 py-1.5 ${
+                          previewMode === m ? 'bg-amber-600/80 text-white' : 'text-slate-400 hover:bg-slate-800'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
                   {previewPhase === 'running' || previewWaiting ? (
                     <>
                       <button
@@ -1653,11 +1701,17 @@ export default function AnvilProjectPage() {
                 </div>
               </div>
               <p className="text-xs text-slate-500">
-                {t(
-                  'Ejecuta la app de esta sesión (next dev) con una base de datos de staging desechable (sin datos reales). Una sola vista previa activa a la vez; se detiene tras',
-                  'Corre a app desta sessão (next dev) com uma base de dados de staging descartável (sem dados reais). Um só preview activo de cada vez; pára após',
-                  'Runs this session’s app (next dev) against a disposable staging database (no real data). One active preview at a time; stops after',
-                )}{' '}
+                {previewMode === 'build'
+                  ? t(
+                      'Compila la app completa de esta sesión (build de producción, incluye /hub; incremental ~3–5 min, la primera ~8–10 min) con una base de datos de staging desechable. Espera si hay un verify o un deploy en curso. Una sola vista previa a la vez; se detiene tras',
+                      'Compila a app completa desta sessão (build de produção, inclui /hub; incremental ~3–5 min, a primeira ~8–10 min) com uma base de dados de staging descartável. Espera se houver um verify ou um deploy em curso. Um só preview de cada vez; pára após',
+                      'Builds this session’s whole app (production build, includes /hub; incremental ~3–5 min, first one ~8–10 min) against a disposable staging database. Waits while a verify or a deploy is running. One preview at a time; stops after',
+                    )
+                  : t(
+                      'Modo rápido (next dev): bueno para páginas públicas; /hub no cabe en la memoria del servidor. Base de datos de staging desechable. Se detiene tras',
+                      'Modo rápido (next dev): bom para páginas públicas; /hub não cabe na memória do servidor. Base de dados de staging descartável. Pára após',
+                      'Fast mode (next dev): good for public pages; /hub does not fit in the server’s memory. Disposable staging database. Stops after',
+                    )}{' '}
                 {livePreview?.preview?.idleTimeoutMin ?? 20} min {t('sin uso.', 'sem uso.', 'idle.')}
               </p>
               {livePreview?.depsPending && (
@@ -1688,14 +1742,64 @@ export default function AnvilProjectPage() {
                   {livePreview.preview.error}
                 </pre>
               )}
-              {previewWaiting && (
+              {previewWaiting && !previewBuild && (
                 <p className="text-xs text-amber-300 flex items-center gap-2">
                   <Loader2 className="w-3 h-3 animate-spin" />
-                  {t(
-                    'Preparando base de datos y compilando (1–3 min la primera vez)…',
-                    'A preparar base de dados e a compilar (1–3 min na primeira vez)…',
-                    'Preparing database and compiling (1–3 min the first time)…',
+                  {previewPhase === 'preparing'
+                    ? t(
+                        'Preparando la base de datos de staging…',
+                        'A preparar a base de dados de staging…',
+                        'Preparing the staging database…',
+                      )
+                    : t('Compilando (1–3 min la primera vez)…', 'A compilar (1–3 min na primeira vez)…', 'Compiling (1–3 min the first time)…')}
+                </p>
+              )}
+              {previewWaiting && previewBuild && (
+                <div className="space-y-1.5 rounded-xl border border-amber-500/20 bg-amber-500/5 p-3">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="flex items-center gap-2 text-amber-200">
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                      {previewBuild.label}
+                      {previewBuild.pages ? ` (${previewBuild.pages.done}/${previewBuild.pages.total})` : ''}
+                      {previewBuild.startedAt ? (previewBuild.warm ? ' · incremental' : ' · cold') : ''}
+                    </span>
+                    {previewBuild.startedAt ? (
+                      <span className="text-slate-400 font-mono">
+                        {fmtDuration(previewBuild.elapsedSec)} ·{' '}
+                        {previewBuild.overdue
+                          ? t('tardando más de lo normal', 'a demorar mais do que o normal', 'taking longer than usual')
+                          : `~${fmtDuration(previewBuild.etaSec ?? 0)} ${t('restantes', 'restantes', 'left')}`}
+                      </span>
+                    ) : null}
+                  </div>
+                  {previewBuild.startedAt ? (
+                    <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                      <div
+                        className="h-full bg-amber-500 transition-all duration-700"
+                        style={{ width: `${Math.round(Math.max(0.02, previewBuild.progress) * 100)}%` }}
+                      />
+                    </div>
+                  ) : null}
+                  {previewPhase === 'waiting' && previewBuild.waitReason && (
+                    <p className="text-[11px] text-slate-400">{previewBuild.waitReason}</p>
                   )}
+                  {livePreview?.preview?.logTail && (
+                    <pre className="font-mono text-[10px] text-slate-400 whitespace-pre-wrap max-h-24 overflow-hidden">
+                      {livePreview.preview.logTail.split('\n').filter((l) => l.trim() && !/^\d\d:\d\d:\d\d\s+at /.test(l)).slice(-5).join('\n')}
+                    </pre>
+                  )}
+                </div>
+              )}
+              {previewMetrics && (previewPhase === 'running' || previewWaiting) && (
+                <p className="text-[11px] text-slate-500">
+                  {t('Último build:', 'Último build:', 'Last build:')} {fmtDuration(previewMetrics.buildSec)}
+                  {previewMetrics.warm ? ' (incremental)' : ' (cold)'}
+                  {previewMetrics.reused ? ` · ${t('reutilizado, sin cambios', 'reutilizado, sem alterações', 'reused, no changes')}` : ''} ·{' '}
+                  {t('pico', 'pico', 'peak')} {previewMetrics.peakMb} MB
+                  {previewMetrics.minHostAvailMb != null
+                    ? ` · ${t('RAM libre mín. del servidor', 'RAM livre mín. do servidor', 'min server free RAM')} ${previewMetrics.minHostAvailMb} MB`
+                    : ''}
+                  {previewMetrics.runMb != null ? ` · ${t('en ejecución', 'a correr', 'running')} ${previewMetrics.runMb} MB` : ''}
                 </p>
               )}
               {previewPhase === 'running' && (

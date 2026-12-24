@@ -22,6 +22,13 @@ git reset --hard origin/main
 echo "HEAD $(git rev-parse --short HEAD)"
 
 echo "=== Build web (pode demorar 10–20 min; VPS precisa de RAM livre) ==="
+# ANVIL (preview next build / verify tsc) espera enquanto esta flag existir — RAM para este build.
+ANVIL_VOL="$(docker volume inspect -f '{{.Mountpoint}}' infra_anvil_runner_data 2>/dev/null || true)"
+if [ -n "$ANVIL_VOL" ] && [ -d "$ANVIL_VOL" ]; then
+  mkdir -p "$ANVIL_VOL/locks" && chown 10001:10001 "$ANVIL_VOL/locks" 2>/dev/null || true
+  date -u +%FT%TZ > "$ANVIL_VOL/locks/prod-web-build" || true
+  trap 'rm -f "$ANVIL_VOL/locks/prod-web-build"' EXIT
+fi
 cd /opt/etholys/infra
 export DOCKER_BUILDKIT=1
 export NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=2048}"

@@ -2,12 +2,12 @@
 FROM node:20-bookworm
 
 RUN apt-get update -y && apt-get install -y --no-install-recommends \
-    ripgrep openssl ca-certificates procps less \
+    ripgrep openssl ca-certificates procps less rsync \
   && rm -rf /var/lib/apt/lists/* \
   && useradd -m -u 10001 -s /bin/bash runner
 
 WORKDIR /app
-COPY package.json server.mjs preview.mjs preview-seed.cjs askpass.sh entrypoint.sh preview-entrypoint.sh ./
+COPY package.json server.mjs preview.mjs preview-seed.cjs preview-fonts.cjs askpass.sh entrypoint.sh preview-entrypoint.sh ./
 COPY lib ./lib
 RUN chmod 755 /app/askpass.sh /app/entrypoint.sh /app/preview-entrypoint.sh
 

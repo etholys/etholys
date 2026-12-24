@@ -1,7 +1,7 @@
 # ETHOLYS Lab — ANVIL (agente de engenharia interno)
 
-**Status:** F0–F4 feito · **F5 MVP** (motor agente com tools, test verify, publish gates) · **F5c live preview** · **F5d streaming, stop, terminal, checkpoints** · ponte MUSE → ANVIL  
-**Versão:** 0.6  
+**Status:** F0–F4 feito · **F5 MVP** (motor agente com tools, test verify, publish gates) · **F5c live preview** · **F5d streaming, stop, terminal, checkpoints** · **F5e preview build de produção + verify incremental** · ponte MUSE → ANVIL  
+**Versão:** 0.7  
 **Data:** 2026-12-23  
 **Público:** admin Etholys / agentes de IA  
 
@@ -177,7 +177,7 @@ Extras F5b (dez/2026):
 
 ### F5c — Live preview por sessão
 
-Ver as alterações **antes** de publicar: `next dev` do workspace da sessão contra um **Postgres de staging descartável**.
+Ver as alterações **antes** de publicar: build de produção (F5e; ou `next dev` em modo rápido) do workspace da sessão contra um **Postgres de staging descartável**.
 
 | Peça | Detalhe |
 |------|---------|
@@ -220,6 +220,19 @@ Login no iframe: o preview é cross-site (embutido em app.etholys.com), por isso
 | @menções | `@caminho/ficheiro` no input: autocomplete (`workspace` action `files`), até 4 ficheiros anexados ao pedido ao modelo (≤ 400 linhas cada; não vai para o histórico) |
 | Âmbito por papel | Não-owners não recebem `run_command` (nem publish); prompt avisa o modelo |
 | Verify | Coalescido por workspace; `tsc` corre sem lock (status/preview não bloqueiam); se a árvore mudar durante o verify, resultado `ok: false` |
+
+### F5e — Preview build de produção, mutex de RAM, verify incremental (v0.7)
+
+| Peça | Detalhe |
+|------|---------|
+| Modos do preview | **`build` (defeito)**: `rsync` do `apps/web` da sessão para um dir **estável** `/data/preview-build/web` → `next build` (`SKIP_TYPECHECK=1`, `--no-lint`, `outputFileTracing: false`, `cpus: 1`, `webpackBuildWorker`, heap `ANVIL_PREVIEW_BUILD_HEAP_MB`=2048, `nice 15`) → `next start` (heap 1024). Caminho fixo ⇒ `.next/cache` (webpack) reaproveitado entre sessões: build incremental. Sem alterações desde o último build OK ⇒ só `next start`. **`dev`** (“Rápido”): `next dev` como antes — páginas públicas; `/hub` não cabe na RAM |
+| Fontes offline | O preview não tem internet: `next/font/google` usa `NEXT_FONT_GOOGLE_MOCKED_RESPONSES=/app/preview-fonts.cjs`; CSS+woff2 reais em `/data/preview-fonts` (host: `bash scripts/anvil-preview-fonts.sh`, lê `missing.txt`); sem cache ⇒ fallback `@font-face` (fonte de fallback) |
+| Mutex “heavy” | `lib/heavy-lock.mjs`: dir atómico `/data/locks/heavy` (heartbeat 10 s, stale 90 s) partilhado por runner e preview — `next build` do preview e `tsc` do verify **nunca** em paralelo. `deploy-forge-web.sh` escreve `/data/locks/prod-web-build` (volume `infra_anvil_runner_data`) durante o build de produção: ANVIL espera; um `next build` do preview em curso é morto e retomado depois |
+| Guarda de RAM | Build só arranca com `MemAvailable ≥ pico (ANVIL_PREVIEW_BUILD_PEAK_MB) + piso (ANVIL_PREVIEW_BUILD_FLOOR_MB=1500)` (espera até 10 min, depois erro claro); morto se a RAM livre do host cair abaixo do piso (2 amostras). Pico/mín. livre/RAM em execução medidos e mostrados (`metrics`, `/data/preview-build/stats.json`) |
+| UI | Separador Preview: selector “App completa (build)” / “Rápido (dev)”, barra de progresso por passo (compile → page data → páginas estáticas x/y → finalize), decorrido + ETA (duração do último build cold/incremental), motivo de espera, últimas linhas do log, métricas do último build |
+| Verify incremental | tsbuildinfo **dentro** do workspace (`<depsDir>/.anvil-verify.tsbuildinfo.anvil`, excluído do git) ⇒ caminhos relativos iguais em todos os workspaces; workspace novo copia `cache/tsbuild/warm-<lock>-<dir>.tsbuildinfo` (actualizado após cada verify) e só rechecka o que difere. Workspace novo com deps prontas ⇒ prewarm em background (`tsc` sem testes; um verify real espera por ele e corre fresco) |
+| Deps | `package-lock` novo ⇒ cópia (`cp -a`, não hardlinks) do install pronto mais recente + `npm install --prefer-offline` (fallback `npm ci`); mantém os 3 installs mais recentes + os usados por workspaces |
+| Publish | Re-verify mantém-se quando o tree mudou (merge de `main` pode partir tipos fora dos ficheiros da sessão), mas agora é incremental |
 
 ### Ponte MUSE
 

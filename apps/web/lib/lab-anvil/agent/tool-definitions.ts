@@ -237,16 +237,17 @@ export const ANVIL_RUNNER_TOOLS: LlmClientToolDefinition[] = [
   },
 ];
 
-/** Live preview (só quando ANVIL_PREVIEW_ENABLED=1): next dev da sessão contra Postgres de staging. */
+/** Live preview (só quando ANVIL_PREVIEW_ENABLED=1): build da sessão contra Postgres de staging. */
 export const ANVIL_PREVIEW_TOOLS: LlmClientToolDefinition[] = [
   {
     name: 'start_preview',
     description:
-      'Start (or restart) the live preview of this session: `next dev` of apps/web against a disposable staging database, visible to the user in the Preview tab. Only one preview runs at a time (starting stops any other session). Returns immediately; poll preview_status until phase=running (first compile 1-3 min).',
+      'Start (or restart) the live preview of this session against a disposable staging database, visible to the user in the Preview tab. Default mode "build" = production `next build` + `next start` of apps/web (whole app incl. /hub; incremental builds ~3-5 min, first cold build ~8-10 min; waits while a verify or production deploy is running). Mode "dev" = `next dev`, faster for public pages but /hub runs out of memory. Only one preview runs at a time (starting stops any other session). Returns immediately; poll preview_status (every ~60 s, not more often) until phase=running. Restart after further edits to rebuild.',
     input_schema: {
       type: 'object',
       properties: {
-        restart: { type: 'boolean', description: 'Restart even if already running (e.g. after next.config or env changes).' },
+        restart: { type: 'boolean', description: 'Restart even if already running (rebuilds when files changed).' },
+        mode: { type: 'string', enum: ['build', 'dev'], description: 'build (default, full app) or dev (fast, public pages only).' },
       },
       additionalProperties: false,
     },
@@ -254,7 +255,7 @@ export const ANVIL_PREVIEW_TOOLS: LlmClientToolDefinition[] = [
   {
     name: 'preview_status',
     description:
-      'Live preview state of this session: phase (idle|preparing|starting|running|error), recent compile/runtime errors and log tail.',
+      'Live preview state of this session: phase (idle|preparing|waiting|building|starting|running|error), build progress/ETA, recent compile/runtime errors and log tail.',
     input_schema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {

@@ -16,6 +16,7 @@ import {
   resolveInside,
 } from './lib/paths.mjs';
 import { lockKey, schemaSha } from './lib/deps.mjs';
+import { acquireHeavy } from './lib/heavy-lock.mjs';
 import { selectRelevantTests } from './lib/tests-select.mjs';
 import {
   closeTerminal,
@@ -27,7 +28,7 @@ import {
   writeTerminal,
 } from './lib/terminal.mjs';
 
-const VERSION = '1.2.1';
+const VERSION = '1.3.0';
 const PORT = Number(process.env.PORT || 8790);
 const DATA = process.env.ANVIL_RUNNER_DATA || '/data';
 const REPOS = path.join(DATA, 'repos');
@@ -67,8 +68,12 @@ if (!RUNNER_SECRET || RUNNER_SECRET.length < 24) {
   process.exit(1);
 }
 
-for (const d of [REPOS, WS, CACHE, HOME_DIR, path.join(CACHE, 'deps'), path.join(CACHE, 'npm'), path.join(CACHE, 'tsbuild')]) {
+for (const d of [REPOS, WS, CACHE, HOME_DIR, path.join(CACHE, 'deps'), path.join(CACHE, 'npm'), path.join(CACHE, 'tsbuild'), path.join(DATA, 'locks')]) {
   fs.mkdirSync(d, { recursive: true });
+}
+// Pre-1.3 per-workspace buildinfo (absolute layout, not reusable) — superseded by the in-workspace one.
+for (const f of fs.readdirSync(path.join(CACHE, 'tsbuild'))) {
+  if (!f.startsWith('warm-')) fs.rmSync(path.join(CACHE, 'tsbuild', f), { force: true });
 }
 
 /** Env for agent-driven commands: no secrets, confined HOME. */
@@ -283,8 +288,15 @@ async function ensureBaseRepo(repo) {
   }
   await fsp.rename(tmp, dir);
   // Symlinked node_modules are not matched by `node_modules/` in .gitignore.
-  await fsp.appendFile(path.join(dir, '.git', 'info', 'exclude'), '\nnode_modules\n*.tsbuildinfo.anvil\n');
+  await ensureExcludes(dir);
   return dir;
+}
+
+async function ensureExcludes(baseDir) {
+  const f = path.join(baseDir, '.git', 'info', 'exclude');
+  const cur = await fsp.readFile(f, 'utf8').catch(() => '');
+  const missing = ['node_modules', '*.tsbuildinfo.anvil'].filter((p) => !cur.split('\n').includes(p));
+  if (missing.length) await fsp.appendFile(f, `\n${missing.join('\n')}\n`);
 }
 
 async function fetchBase(baseDir, repo, branch) {
@@ -307,6 +319,7 @@ async function ensureWorkspace(body) {
     let created = false;
     if (!fs.existsSync(path.join(dir, '.git'))) {
       const baseDir = await ensureBaseRepo(repo);
+      await ensureExcludes(baseDir);
       await fetchBase(baseDir, repo, baseBranch);
       await git(baseDir, ['worktree', 'prune']);
       const hasLocal = (await git(baseDir, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`])).code === 0;
@@ -333,8 +346,12 @@ async function ensureWorkspace(body) {
       Object.assign(meta, JSON.parse(await fsp.readFile(metaPath(id), 'utf8')));
     }
     await fsp.writeFile(metaPath(id), JSON.stringify(meta, null, 2));
-    await linkDeps(meta).catch(() => {});
+    const linked = await linkDeps(meta).catch(() => false);
     if (body.prepareDeps !== false) startDepsInstall(meta).catch(() => {});
+    // New workspace: warm its tsc buildinfo in the background so the first verify is incremental.
+    if (created && linked && body.prewarm !== false) {
+      verifyTool(meta, { tests: false, prewarm: true }).catch((e) => console.error('[anvil-runner] prewarm', id, e?.message || e));
+    }
     // status stages the index: same lock as every other git write on this worktree.
     return { created, ...(await withLock(`ws:${id}`, () => workspaceStatus(meta))) };
   });
@@ -373,6 +390,45 @@ async function linkDeps(meta) {
   return true;
 }
 
+function readyDeps() {
+  const root = path.join(CACHE, 'deps');
+  return fs
+    .readdirSync(root)
+    .map((k) => {
+      try {
+        return { key: k, dir: path.join(root, k), at: fs.statSync(path.join(root, k, '.ready')).mtimeMs };
+      } catch {
+        return null;
+      }
+    })
+    .filter(Boolean)
+    .sort((a, b) => b.at - a.at);
+}
+
+function newestReadyDeps(exceptKey) {
+  return readyDeps().find((d) => d.key !== exceptKey)?.dir || null;
+}
+
+/** Keep the 3 newest installs plus any still used by a workspace (~1.7 GB each). */
+async function pruneDeps() {
+  const used = new Set();
+  for (const f of await fsp.readdir(WS).catch(() => [])) {
+    if (!f.endsWith('.json')) continue;
+    try {
+      const meta = JSON.parse(await fsp.readFile(path.join(WS, f), 'utf8'));
+      const k = depsKeyFor(meta);
+      if (k) used.add(k);
+    } catch {
+      /* skip */
+    }
+  }
+  for (const d of readyDeps().slice(3)) {
+    if (used.has(d.key) || depsJobs.get(d.key)?.state === 'installing') continue;
+    await fsp.rm(d.dir, { recursive: true, force: true });
+    console.log(`[anvil-runner] pruned deps cache ${d.key}`);
+  }
+}
+
 async function startDepsInstall(meta) {
   const st = depsState(meta);
   if (st.state === 'ready' || st.state === 'installing' || st.state === 'none') return st;
@@ -387,10 +443,32 @@ async function startDepsInstall(meta) {
     for (const f of ['package.json', 'package-lock.json']) await fsp.copyFile(path.join(src, f), path.join(dir, f));
     if (fs.existsSync(path.join(src, 'prisma'))) await fsp.cp(path.join(src, 'prisma'), path.join(dir, 'prisma'), { recursive: true });
     const env = sandboxEnv({ NODE_OPTIONS: '--max-old-space-size=1024' });
-    const r = await withExecSlot(() =>
-      run('npm', ['ci', '--legacy-peer-deps', '--no-audit', '--no-fund'], { cwd: dir, env, timeoutMs: 1_500_000 }),
-    );
-    job.log += r.stdout.slice(-4000) + r.stderr.slice(-4000);
+    // Lockfile changed: start from a full copy of the newest ready install and let npm reconcile
+    // only the packages that differ (minutes faster than a cold npm ci). Real copy, not hardlinks:
+    // npm/prisma rewrite files in place and must not touch the other cache.
+    const prev = newestReadyDeps(key);
+    let r = null;
+    if (prev) {
+      job.log += `seeding from deps ${path.basename(prev)}\n`;
+      const cp = await run('cp', ['-a', path.join(prev, 'node_modules'), path.join(dir, 'node_modules')], { env, timeoutMs: 900_000 });
+      if (cp.code === 0) {
+        r = await withExecSlot(() =>
+          run('npm', ['install', '--prefer-offline', '--legacy-peer-deps', '--no-audit', '--no-fund'], { cwd: dir, env, timeoutMs: 1_500_000 }),
+        );
+        job.log += r.stdout.slice(-3000) + r.stderr.slice(-3000);
+      }
+      if (!r || r.code !== 0) {
+        job.log += 'seeded install failed — falling back to npm ci\n';
+        await fsp.rm(path.join(dir, 'node_modules'), { recursive: true, force: true });
+        r = null;
+      }
+    }
+    if (!r) {
+      r = await withExecSlot(() =>
+        run('npm', ['ci', '--legacy-peer-deps', '--no-audit', '--no-fund'], { cwd: dir, env, timeoutMs: 1_500_000 }),
+      );
+      job.log += r.stdout.slice(-4000) + r.stderr.slice(-4000);
+    }
     if (r.code !== 0) {
       job.state = 'error';
       return;
@@ -402,6 +480,7 @@ async function startDepsInstall(meta) {
     }
     await fsp.writeFile(path.join(dir, '.ready'), new Date().toISOString());
     job.state = 'ready';
+    await pruneDeps().catch(() => {});
   })().catch((e) => {
     job.state = 'error';
     job.log += String(e?.stack || e);
@@ -661,10 +740,41 @@ const verifyJobs = new Map();
 function verifyTool(meta, body, ctx = {}) {
   const id = meta.workspaceId;
   const running = verifyJobs.get(id);
-  if (running) return running;
-  const job = verifyOnce(meta, body, ctx).finally(() => verifyJobs.delete(id));
-  verifyJobs.set(id, job);
-  return job;
+  if (running) {
+    // A background prewarm only fills the tsc cache: real verifies run fresh right after it.
+    if (running.prewarm && !body.prewarm) return running.promise.catch(() => {}).then(() => verifyTool(meta, body, ctx));
+    return running.promise;
+  }
+  const promise = verifyOnce(meta, body, ctx).finally(() => verifyJobs.delete(id));
+  verifyJobs.set(id, { promise, prewarm: body.prewarm === true });
+  return promise;
+}
+
+/**
+ * tsc buildinfo lives inside the workspace app so its relative paths are identical for every
+ * workspace (/data/ws/<id>/<depsDir> → ../../../../cache/deps/<key>); a new workspace starts from
+ * the last warm one for the same lockfile and only rechecks what differs.
+ */
+function buildInfoPaths(meta, key) {
+  return {
+    own: path.join(wsDir(meta.workspaceId), meta.depsDir, '.anvil-verify.tsbuildinfo.anvil'),
+    warm: path.join(CACHE, 'tsbuild', `warm-${key}-${meta.depsDir.replace(/[^A-Za-z0-9]/g, '_')}.tsbuildinfo`),
+  };
+}
+
+async function seedBuildInfo(meta, key) {
+  const p = buildInfoPaths(meta, key);
+  if (fs.existsSync(p.own) || !fs.existsSync(p.warm)) return false;
+  await fsp.copyFile(p.warm, p.own);
+  return true;
+}
+
+async function saveWarmBuildInfo(meta, key) {
+  const p = buildInfoPaths(meta, key);
+  if (!fs.existsSync(p.own)) return;
+  const tmp = `${p.warm}.${process.pid}.tmp`;
+  await fsp.copyFile(p.own, tmp);
+  await fsp.rename(tmp, p.warm);
 }
 
 async function verifyOnce(meta, body, ctx) {
@@ -698,22 +808,40 @@ async function verifyOnce(meta, body, ctx) {
     }
   }
 
-  const before = await snapshotTree(meta);
+  const seeded = await seedBuildInfo(meta, st.key).catch(() => false);
   const tsc = path.join(depsRoot, 'node_modules', 'typescript', 'bin', 'tsc');
-  const buildInfo = path.join(CACHE, 'tsbuild', `${meta.workspaceId}.tsbuildinfo`);
-  const r = await withExecSlot(() =>
-    run('node', [tsc, '--noEmit', '-p', 'tsconfig.json', '--incremental', '--tsBuildInfoFile', buildInfo, '--pretty', 'false'], {
-      cwd: proj,
-      env,
-      timeoutMs: 900_000,
-      maxOut: 2_000_000,
-      workspaceId: meta.workspaceId,
-      signal: ctx.signal,
-    }),
-  );
+  const buildInfo = buildInfoPaths(meta, st.key).own;
+  // tsc (~1.5-2 GB) never overlaps a preview `next build` or a production web build.
+  const waitStart = Date.now();
+  let release;
+  try {
+    release = await acquireHeavy(DATA, { kind: 'verify', owner: 'anvil-runner', label: meta.workspaceId }, { signal: ctx.signal });
+  } catch (e) {
+    if (e?.cancelled) return { ok: false, pending: false, cancelled: true, changedFiles: [], log: 'verify cancelled by user' };
+    throw e;
+  }
+  const waitedSec = Math.round((Date.now() - waitStart) / 1000);
+  let before;
+  let r;
+  try {
+    before = await snapshotTree(meta);
+    r = await withExecSlot(() =>
+      run('node', [tsc, '--noEmit', '-p', 'tsconfig.json', '--incremental', '--tsBuildInfoFile', buildInfo, '--pretty', 'false'], {
+        cwd: proj,
+        env,
+        timeoutMs: 900_000,
+        maxOut: 2_000_000,
+        workspaceId: meta.workspaceId,
+        signal: ctx.signal,
+      }),
+    );
+  } finally {
+    release();
+  }
   if (r.cancelled) {
     return { ok: false, pending: false, cancelled: true, changedFiles: before.files.map((f) => f.path), log: 'verify cancelled by user' };
   }
+  if (!r.timedOut && (r.code === 0 || r.code === 2)) await saveWarmBuildInfo(meta, st.key).catch(() => {});
   const out = `${r.stdout}\n${r.stderr}`;
   const prefix = meta.depsDir === '.' ? '' : `${meta.depsDir}/`;
   const errors = [];
@@ -731,7 +859,9 @@ async function verifyOnce(meta, body, ctx) {
   const changedDuring = after.tree !== before.tree;
   const ok = tscOk && (!tests || tests.ok) && !changedDuring;
   const summary = [
-    `tsc exit=${r.code}${r.timedOut ? ' (timeout)' : ''} in ${Math.round(r.durationMs / 1000)}s`,
+    `tsc exit=${r.code}${r.timedOut ? ' (timeout)' : ''} in ${Math.round(r.durationMs / 1000)}s${seeded ? ' (incremental from warm cache)' : ''}${
+      waitedSec >= 2 ? ` · waited ${waitedSec}s for a free heavy-work slot` : ''
+    }`,
     `errors total=${errors.length} · in changed files=${errorsInChanged.length} · changed files=${changedSet.size}`,
     ...errorsInChanged.slice(0, 60).map((e) => `${e.file}:${e.line} ${e.code} ${e.message}`),
     errors.length > errorsInChanged.length ? `(${errors.length - errorsInChanged.length} pre-existing errors outside changed files ignored)` : '',
@@ -750,6 +880,7 @@ async function verifyOnce(meta, body, ctx) {
     errorsInChanged,
     changedFiles: [...changedSet],
     tests: tests ? { ok: tests.ok, files: tests.files, pass: tests.pass, fail: tests.fail } : null,
+    timing: { tscSec: Math.round(r.durationMs / 1000), waitedSec, seededFromWarm: seeded },
     tree: before.tree,
     head: before.head,
     log: summary,
@@ -899,7 +1030,6 @@ async function cleanupIdleWorkspaces({ maxIdleDays = WS_IDLE_DAYS, dryRun = fals
     try {
       const meta = JSON.parse(await fsp.readFile(metaPath(id), 'utf8'));
       await withLock(`ws:${id}`, () => removeWorkspace(meta));
-      await fsp.rm(path.join(CACHE, 'tsbuild', `${id}.tsbuildinfo`), { force: true });
       removed.push({ id, idleDays });
       console.log(`[anvil-runner] cleanup: removed idle workspace ${id} (${idleDays} d)`);
     } catch (e) {
