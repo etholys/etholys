@@ -5,6 +5,7 @@ import { hasGeminiApiKey } from '@/lib/gemini-client';
 import { usageFromAnthropicResponse, usageFromGeminiMetadata, type LlmUsageSnapshot } from '@/lib/llm-usage';
 import { geminiThinkingConfig, type AssistantModel, type EffortId } from '@/lib/lab-athena/models';
 import { anthropicCachedPayload } from '@/lib/lab-athena/prompt';
+import { geminiParts, type TurnMessage } from '@/lib/lab-athena/attachments';
 import {
   consumeAnthropicEvent,
   consumeGeminiChunk,
@@ -26,8 +27,6 @@ export class AthenaTurnError extends Error {
     this.name = 'AthenaTurnError';
   }
 }
-
-type TurnMessage = { role: 'user' | 'assistant'; content: string };
 
 type TurnOpts = {
   model: AssistantModel;
@@ -133,7 +132,7 @@ async function streamGemini(opts: TurnOpts): Promise<void> {
     systemInstruction: { parts: [{ text: opts.system }] },
     contents: opts.messages.map((m) => ({
       role: m.role === 'assistant' ? 'model' : 'user',
-      parts: [{ text: m.content }],
+      parts: geminiParts(m),
     })),
     generationConfig,
   };

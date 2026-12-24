@@ -14,6 +14,7 @@ export async function POST(req: Request) {
     effort?: string;
     webSearch?: boolean;
     projectId?: string | null;
+    attachmentIds?: string[];
   };
   try {
     body = await req.json();
@@ -29,6 +30,7 @@ export async function POST(req: Request) {
       effort: body.effort,
       webSearch: body.webSearch,
       projectId: body.projectId,
+      attachmentIds: Array.isArray(body.attachmentIds) ? body.attachmentIds : null,
       signal: req.signal,
       send,
     }),

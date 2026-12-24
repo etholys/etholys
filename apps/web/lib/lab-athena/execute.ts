@@ -7,6 +7,14 @@ import { escalateAthenaPick, routeAthenaTurn, type AutoPick, type AutoReason } f
 import { clampEffort, findAssistantModel, isAutoModel, resolveChatModel, resolveModelChoice } from '@/lib/lab-athena/models';
 import { buildAthenaSystemPrompt, coalesceTurns, titleFromMessage, TURN_LIMITS } from '@/lib/lab-athena/prompt';
 import { AthenaTurnError, streamAthenaCompletion } from '@/lib/lab-athena/run-turn';
+import {
+  ATHENA_MAX_FILES,
+  ATTACHMENT_BUDGETS,
+  attachmentWeight,
+  fitAttachments,
+  type TurnAttachment,
+} from '@/lib/lab-athena/attachments';
+import { linkAttachments, turnAttachmentsByMessage } from '@/lib/lab-athena/attachments-store';
 
 export type AthenaSend = (event: Record<string, unknown>) => void;
 
@@ -20,13 +28,27 @@ export async function executeAthenaTurn(opts: {
   projectId?: string | null;
   /** Refaz esta resposta (a última da conversa) com o modelo do degrau acima. */
   retryOf?: string | null;
+  /** Anexos carregados no composer (POST /api/lab/athena/attachments). */
+  attachmentIds?: string[] | null;
   signal: AbortSignal;
   send: AthenaSend;
 }): Promise<void> {
   const retryOf = opts.retryOf?.trim() || null;
   const content = opts.content.trim();
-  if (!retryOf && !content) throw new AthenaTurnError('Escreve uma mensagem.');
+  const attachmentIds = retryOf ? [] : Array.from(new Set((opts.attachmentIds ?? []).filter((id) => typeof id === 'string')));
+  if (!retryOf && !content && !attachmentIds.length) throw new AthenaTurnError('Escreve uma mensagem.');
   if (content.length > 100_000) throw new AthenaTurnError('A mensagem é demasiado longa.');
+  if (attachmentIds.length > ATHENA_MAX_FILES) throw new AthenaTurnError(`No máximo ${ATHENA_MAX_FILES} anexos por mensagem.`);
+  const pendingFiles = attachmentIds.length
+    ? await prisma.labAthenaAttachment.findMany({
+        where: { id: { in: attachmentIds }, ownerId: opts.userId, messageId: null },
+        select: { name: true },
+      })
+    : [];
+  if (pendingFiles.length !== attachmentIds.length) {
+    throw new AthenaTurnError('Um dos anexos já não está disponível. Volta a anexá-lo.');
+  }
+  const titleSource = content || pendingFiles.map((file) => file.name).join(', ');
 
   const existing = opts.chatId
     ? await prisma.labAthenaChat.findFirst({
@@ -71,8 +93,8 @@ export async function executeAthenaTurn(opts: {
           modelId: choice.modelId,
           effort: choice.effort,
           webSearch,
-          ...(existing.title === 'Nova conversa' && content
-            ? { title: titleFromMessage(content) }
+          ...(existing.title === 'Nova conversa' && titleSource
+            ? { title: titleFromMessage(titleSource) }
             : {}),
         },
       })
@@ -80,7 +102,7 @@ export async function executeAthenaTurn(opts: {
         data: {
           ownerId: opts.userId,
           projectId,
-          title: titleFromMessage(content),
+          title: titleFromMessage(titleSource),
           modelId: choice.modelId,
           effort: choice.effort,
           webSearch,
@@ -92,6 +114,7 @@ export async function executeAthenaTurn(opts: {
     : await prisma.labAthenaMessage.create({
         data: { chatId: chat.id, role: 'user', content },
       });
+  const linked = userMessage ? await linkAttachments(opts.userId, userMessage.id, attachmentIds) : [];
 
   opts.send({
     type: 'meta',
@@ -105,13 +128,17 @@ export async function executeAthenaTurn(opts: {
       updatedAt: chat.updatedAt.toISOString(),
     },
     userMessageId: userMessage?.id,
+    attachments: linked,
   });
 
-  const history = await prisma.labAthenaMessage.findMany({
+  const rows = await prisma.labAthenaMessage.findMany({
     where: { chatId: chat.id, replaced: false, ...(retryOf ? { id: { not: retryOf } } : {}) },
     orderBy: { createdAt: 'asc' },
-    select: { role: true, content: true, modelId: true, effort: true },
+    select: { id: true, role: true, content: true, modelId: true, effort: true },
   });
+  const files = await turnAttachmentsByMessage(rows.filter((row) => row.role === 'user').map((row) => row.id));
+  const history = rows.map((row) => ({ ...row, attachments: files.get(row.id) }));
+  const lastUser = [...history].reverse().find((row) => row.role === 'user');
   const project = chat.projectId
     ? await prisma.labAthenaProject.findFirst({
         where: { id: chat.projectId, ownerId: opts.userId },
@@ -123,7 +150,14 @@ export async function executeAthenaTurn(opts: {
   const plan: { picks: AutoPick[]; reason: AutoReason | null } = escalation
     ? { picks: escalation, reason: 'retry' }
     : auto
-      ? planAutoTurn({ content, webSearch, history, instructions: project?.instructions, providers })
+      ? planAutoTurn({
+          content,
+          extraChars: attachmentWeight(lastUser?.attachments ?? []),
+          webSearch,
+          history,
+          instructions: project?.instructions,
+          providers,
+        })
       : { picks: [resolveModelChoice(chat.modelId, chat.effort)], reason: null };
   const mayFallBack = auto || !!escalation;
 
@@ -179,7 +213,10 @@ export async function executeAthenaTurn(opts: {
           effort: used.effort,
           webSearch,
           system,
-          messages: coalesceTurns(history, TURN_LIMITS[used.model.provider]),
+          messages: fitAttachments(
+            coalesceTurns(history, TURN_LIMITS[used.model.provider]),
+            ATTACHMENT_BUDGETS[used.model.provider],
+          ),
           signal: opts.signal,
           onUsage: (snapshot) => {
             usage.seen = true;
@@ -252,8 +289,16 @@ function usageForClient(usage: { input: number; output: number; cacheRead: numbe
 
 function planAutoTurn(opts: {
   content: string;
+  /** Peso dos anexos desta mensagem (attachmentWeight). */
+  extraChars: number;
   webSearch: boolean;
-  history: Array<{ role: string; content: string; modelId: string | null; effort: string | null }>;
+  history: Array<{
+    role: string;
+    content: string;
+    modelId: string | null;
+    effort: string | null;
+    attachments?: TurnAttachment[];
+  }>;
   instructions?: string | null;
   providers: { anthropic: boolean; gemini: boolean };
 }): { picks: AutoPick[]; reason: AutoReason } {
@@ -261,9 +306,13 @@ function planAutoTurn(opts: {
   const lastModel = findAssistantModel(lastAnswer?.modelId);
   const previous = lastModel ? { model: lastModel, effort: clampEffort(lastModel, lastAnswer?.effort) } : null;
   const contextChars =
-    opts.history.reduce((sum, message) => sum + message.content.length, 0) - opts.content.length + (opts.instructions?.length ?? 0);
+    opts.history.reduce((sum, message) => sum + message.content.length + attachmentWeight(message.attachments ?? []), 0) -
+    opts.content.length -
+    opts.extraChars +
+    (opts.instructions?.length ?? 0);
   const route = routeAthenaTurn({
     content: opts.content,
+    extraChars: opts.extraChars,
     webSearch: opts.webSearch,
     providers: opts.providers,
     previous,

@@ -51,9 +51,20 @@ Cada resposta guarda `LabAthenaMessage.modelId` / `effort` e o ecrã mostra por 
 - **Perfil do Auto por resposta:** `LabAthenaMessage.autoReason` (null = modelo fixado). O painel usa-o para a % de Auto e para a secção «Por perfil do Auto» (respostas, custo, 👍/👎, refeitas) — onde se vê que perfis erram e as regras de `auto-route.ts` a afinar.
 - **Limites do histórico** (`TURN_LIMITS` em `prompt.ts`): a mensagem atual vai inteira até 100 mil caracteres; as anteriores são cortadas a 40 mil (Claude) ou 100 mil (Gemini), com teto total de 300 mil / 800 mil caracteres — acima disso caem as trocas mais antigas.
 
+### Anexos
+
+Clipe no composer, colar (Ctrl+V) ou arrastar: PDF, imagem (png, jpg, webp, gif), Word, Excel, CSV, TXT, MD, JSON. Até 5 por mensagem, 10 MB por ficheiro (5 MB por imagem). Pode enviar-se só o anexo, sem texto.
+
+- **Fluxo:** `POST /api/lab/athena/attachments` (multipart `file`) guarda o ficheiro solto em `LabAthenaAttachment` (bytes na BD, porque o disco do contentor não sobrevive ao deploy). O envio passa `attachmentIds`; o servidor liga-os à mensagem. Soltos com mais de um dia são apagados no upload seguinte. `GET /api/lab/athena/attachments/[id]` serve o ficheiro ao dono; `DELETE` só antes de enviar.
+- **Regra de custo:** o que tem texto vai como texto — PDF com camada de texto, Word, Excel e CSV extraídos com `lib/siep/extract-file-text` / `pdf-parse`, até 200 mil caracteres. Só imagens e **PDFs digitalizados** (menos de ~100 caracteres por página) vão em binário (bloco `document`/`image` no Claude, `inlineData` no Gemini); o ecrã marca-os como «scan». Digitalizados acima de 100 páginas são recusados.
+- **Histórico:** os anexos voltam em cada turno (com cache de prompt no Claude). Acima do orçamento por pedido (`ATTACHMENT_BUDGETS`: Claude 300 mil caracteres / 24 MB binário; Gemini 1 milhão / 14 MB) os mais antigos viram uma nota «anexo omitido».
+- **Auto:** o tamanho dos anexos conta para o perfil (um edital de 40 mil caracteres vai para contexto longo); uma página digitalizada pesa ~2 mil caracteres. As regras de texto só leem o que a pessoa escreveu.
+
+Código: `apps/web/lib/lab-athena/attachments.ts` (puro) e `attachments-store.ts` (servidor).
+
 ## Dados
 
-`LabAthenaProject`, `LabAthenaChat`, `LabAthenaMessage`. Migrações `20261217180000_lab_athena` e `20261222160000_lab_athena_auto`. O contentor web aplica `prisma migrate deploy` ao arrancar.
+`LabAthenaProject`, `LabAthenaChat`, `LabAthenaMessage`, `LabAthenaAttachment`. Migrações `20261217180000_lab_athena`, `20261222160000_lab_athena_auto`, `20261223130000_lab_athena_usage`, `20261223170000_lab_athena_feedback` e `20261223230000_lab_athena_attachments`. O contentor web aplica `prisma migrate deploy` ao arrancar.
 
 ## Fora disto
 

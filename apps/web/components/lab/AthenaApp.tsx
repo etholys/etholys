@@ -16,8 +16,24 @@ import {
 import { useSession } from 'next-auth/react';
 import Link from 'next/link';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { ArrowUp, BarChart3, FolderClosed, Globe, Plus, Search, Square, ThumbsDown, ThumbsUp, Trash2 } from 'lucide-react';
+import {
+  ArrowUp,
+  BarChart3,
+  FileText,
+  FolderClosed,
+  Globe,
+  Loader2,
+  Paperclip,
+  Plus,
+  Search,
+  Square,
+  ThumbsDown,
+  ThumbsUp,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { AthenaUsage } from '@/components/lab/AthenaUsage';
+import { ATHENA_MAX_FILES, ATTACHMENT_ACCEPT } from '@/lib/lab-athena/attachments';
 
 type Locale = 'pt' | 'es' | 'en';
 
@@ -48,6 +64,25 @@ type Msg = {
   reason?: AutoReason | null;
   usage?: Usage | null;
   rating?: number | null;
+  attachments?: AttachmentMeta[];
+};
+
+type AttachmentMeta = {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  kind: string;
+  pages: number | null;
+  native: boolean;
+};
+
+type ComposerFile = {
+  key: string;
+  name: string;
+  status: 'uploading' | 'ready' | 'error';
+  meta?: AttachmentMeta;
+  error?: string;
 };
 
 type Usage = {
@@ -67,6 +102,7 @@ type StoredMessage = Partial<Usage> & {
   effort?: string | null;
   autoReason?: string | null;
   rating?: number | null;
+  attachments?: AttachmentMeta[];
 };
 
 const COPY: Record<Locale, Record<string, string>> = {
@@ -104,6 +140,11 @@ const COPY: Record<Locale, Record<string, string>> = {
     confirmDelete: 'Apagar esta conversa?',
     confirmProject: 'Apagar este projeto? As conversas ficam soltas.',
     save: 'Guardar',
+    attach: 'Anexar PDF, imagem, Word, Excel ou texto',
+    uploading: 'A carregar…',
+    remove: 'Tirar',
+    scanned: 'PDF digitalizado: vai como imagem e custa mais',
+    tooMany: 'No máximo 5 anexos por mensagem.',
   },
   es: {
     new: 'Crear',
@@ -139,6 +180,11 @@ const COPY: Record<Locale, Record<string, string>> = {
     confirmDelete: '¿Borrar esta conversación?',
     confirmProject: '¿Borrar este proyecto? Las conversaciones quedan sueltas.',
     save: 'Guardar',
+    attach: 'Adjuntar PDF, imagen, Word, Excel o texto',
+    uploading: 'Subiendo…',
+    remove: 'Quitar',
+    scanned: 'PDF escaneado: va como imagen y cuesta más',
+    tooMany: 'Máximo 5 adjuntos por mensaje.',
   },
   en: {
     new: 'New',
@@ -174,6 +220,11 @@ const COPY: Record<Locale, Record<string, string>> = {
     confirmDelete: 'Delete this chat?',
     confirmProject: 'Delete this project? Its chats stay, unassigned.',
     save: 'Save',
+    attach: 'Attach a PDF, image, Word, Excel or text file',
+    uploading: 'Uploading…',
+    remove: 'Remove',
+    scanned: 'Scanned PDF: sent as images, costs more',
+    tooMany: 'Up to 5 attachments per message.',
   },
 };
 
@@ -234,10 +285,17 @@ export default function AthenaApp() {
   const [titleDraft, setTitleDraft] = useState<string | null>(null);
   const [projectName, setProjectName] = useState('');
   const [projectNotes, setProjectNotes] = useState('');
+  const [files, setFiles] = useState<ComposerFile[]>([]);
+  const [dragging, setDragging] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
   const scroller = useRef<HTMLDivElement | null>(null);
   const box = useRef<HTMLTextAreaElement | null>(null);
+  const picker = useRef<HTMLInputElement | null>(null);
+
+  const readyFiles = files.filter((file) => file.status === 'ready' && file.meta);
+  const uploading = files.some((file) => file.status === 'uploading');
+  const canSend = !streaming && !uploading && (!!draft.trim() || readyFiles.length > 0);
 
   const auto = isAutoModel(modelId);
   const model = findAssistantModel(modelId) ?? ASSISTANT_MODELS[2];
@@ -325,6 +383,7 @@ export default function AthenaApp() {
         role: message.role === 'assistant' ? 'assistant' : 'user',
         content: message.content,
         searchQueries: asQueries(message.searchQueries),
+        attachments: message.attachments ?? [],
         modelId: message.modelId,
         effort: message.effort,
         reason: message.autoReason && message.autoReason in AUTO_REASON_LABELS ? (message.autoReason as AutoReason) : null,
@@ -361,22 +420,66 @@ export default function AthenaApp() {
     box.current?.focus();
   }
 
+  async function upload(list: FileList | File[]) {
+    const incoming = Array.from(list);
+    if (!incoming.length) return;
+    const room = ATHENA_MAX_FILES - files.length;
+    if (room <= 0) {
+      setError(t.tooMany);
+      return;
+    }
+    if (incoming.length > room) setError(t.tooMany);
+    const batch = incoming.slice(0, room).map((file, index) => ({
+      file,
+      key: `${Date.now()}-${index}-${file.name}`,
+    }));
+    setFiles((prev) => [...prev, ...batch.map(({ key, file }) => ({ key, name: file.name, status: 'uploading' as const }))]);
+    await Promise.all(
+      batch.map(async ({ key, file }) => {
+        const form = new FormData();
+        form.append('file', file);
+        try {
+          const response = await fetch('/api/lab/athena/attachments', { method: 'POST', body: form });
+          const data = await response.json().catch(() => ({}));
+          if (!response.ok || !data.attachment) throw new Error(typeof data.error === 'string' ? data.error : 'O anexo falhou.');
+          setFiles((prev) => prev.map((item) => (item.key === key ? { ...item, status: 'ready', meta: data.attachment } : item)));
+        } catch (err) {
+          const message = err instanceof Error ? err.message : 'O anexo falhou.';
+          setFiles((prev) => prev.map((item) => (item.key === key ? { ...item, status: 'error', error: message } : item)));
+        }
+      }),
+    );
+  }
+
+  function dropFile(file: ComposerFile) {
+    setFiles((prev) => prev.filter((item) => item.key !== file.key));
+    if (file.meta) void fetch(`/api/lab/athena/attachments/${file.meta.id}`, { method: 'DELETE' }).catch(() => undefined);
+  }
+
   async function send() {
     const content = draft.trim();
-    if (!content || streaming) return;
+    if (!canSend) return;
+    const sending = readyFiles;
+    const attachments = sending.map((file) => file.meta as AttachmentMeta);
     setDraft('');
+    setFiles((prev) => prev.filter((file) => !sending.includes(file)));
     setError('');
     setView('chat');
     setMenuOpen(false);
-    const userMsg: Msg = { id: `local-user-${Date.now()}`, role: 'user', content, searchQueries: [] };
+    const userMsg: Msg = { id: `local-user-${Date.now()}`, role: 'user', content, searchQueries: [], attachments };
     const pending = `local-assistant-${Date.now()}`;
     setMessages((prev) => [...prev, userMsg, { id: pending, role: 'assistant', content: '', searchQueries: [] }]);
-    await streamTurn(
+    const linked = await streamTurn(
       activeId ? `/api/lab/athena/chats/${activeId}/messages` : '/api/lab/athena/chats',
-      { content, modelId: selectedId, effort, webSearch, projectId },
+      { content, modelId: selectedId, effort, webSearch, projectId, attachmentIds: attachments.map((file) => file.id) },
       pending,
       userMsg.id,
     );
+    if (!linked) {
+      setMessages((prev) => prev.filter((message) => message.id !== userMsg.id));
+      setDraft((current) => current || content);
+      setFiles((prev) => [...sending, ...prev]);
+    }
   }
 
   /** Depois de um 👎: refaz a última resposta com o modelo do degrau acima. */
@@ -398,10 +501,17 @@ export default function AthenaApp() {
     }).catch(() => undefined);
   }
 
-  async function streamTurn(url: string, payload: Record<string, unknown>, pending: string, userMsgId: string | null) {
+  /** Devolve true quando o servidor já guardou a mensagem (evento meta). */
+  async function streamTurn(
+    url: string,
+    payload: Record<string, unknown>,
+    pending: string,
+    userMsgId: string | null,
+  ): Promise<boolean> {
     setStreaming(true);
     const controller = new AbortController();
     abortRef.current = controller;
+    let saved = false;
     try {
       const response = await fetch(url, {
         method: 'POST',
@@ -416,6 +526,7 @@ export default function AthenaApp() {
       await readSse(response, (event) => {
         if (event.type === 'meta' && event.chat && typeof event.chat === 'object') {
           const chat = event.chat as ChatSummary;
+          saved = true;
           setActiveId(chat.id);
           setChats((prev) => [chat, ...prev.filter((item) => item.id !== chat.id)]);
           if (userMsgId && typeof event.userMessageId === 'string') {
@@ -467,6 +578,7 @@ export default function AthenaApp() {
       abortRef.current = null;
       setMessages((prev) => prev.filter((message) => message.id !== pending || message.content || message.searchQueries.length));
     }
+    return saved;
   }
 
   async function saveTitle(title: string) {
@@ -715,8 +827,13 @@ export default function AthenaApp() {
               {messages.map((message) => (
                 <article key={message.id} className={`mb-6 ${message.role === 'user' ? 'flex justify-end' : ''}`}>
                   {message.role === 'user' ? (
-                    <div className="max-w-[85%] whitespace-pre-wrap rounded-2xl bg-[#3a3834] px-4 py-2.5 text-[15.5px] leading-7">
-                      {message.content}
+                    <div className="flex max-w-[85%] flex-col items-end gap-2">
+                      {!!message.attachments?.length && <SentAttachments items={message.attachments} scanned={t.scanned} />}
+                      {message.content && (
+                        <div className="whitespace-pre-wrap rounded-2xl bg-[#3a3834] px-4 py-2.5 text-[15.5px] leading-7">
+                          {message.content}
+                        </div>
+                      )}
                     </div>
                   ) : (
                     <div className="min-w-0">
@@ -784,12 +901,62 @@ export default function AthenaApp() {
                 </button>
               </div>
             )}
-            <div className="relative mx-auto w-full max-w-3xl rounded-[26px] border border-white/10 bg-[#2c2b28] px-3 py-2 shadow-lg">
+            <div
+              onDragOver={(event) => {
+                if (!event.dataTransfer.types.includes('Files')) return;
+                event.preventDefault();
+                setDragging(true);
+              }}
+              onDragLeave={() => setDragging(false)}
+              onDrop={(event) => {
+                if (!event.dataTransfer.files.length) return;
+                event.preventDefault();
+                setDragging(false);
+                void upload(event.dataTransfer.files);
+              }}
+              className={`relative mx-auto w-full max-w-3xl rounded-[26px] border bg-[#2c2b28] px-3 py-2 shadow-lg ${
+                dragging ? 'border-[#c96442]' : 'border-white/10'
+              }`}
+            >
+              {files.length > 0 && (
+                <div className="flex flex-wrap gap-2 px-1 pb-1 pt-1.5">
+                  {files.map((file) => (
+                    <span
+                      key={file.key}
+                      title={file.error || (file.meta?.native ? t.scanned : file.name)}
+                      className={`flex max-w-[240px] items-center gap-1.5 rounded-lg border px-2 py-1 text-[12.5px] ${
+                        file.status === 'error' ? 'border-[#e7b5a2]/40 text-[#e7b5a2]' : 'border-white/10 text-[#d9d4c8]'
+                      }`}
+                    >
+                      {file.status === 'uploading' ? (
+                        <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                      ) : (
+                        <FileText className="h-3.5 w-3.5 shrink-0" />
+                      )}
+                      <span className="truncate">{file.status === 'error' ? file.error : file.name}</span>
+                      {file.meta?.native && <span className="shrink-0 text-[#e7b5a2]">•</span>}
+                      <button
+                        type="button"
+                        title={t.remove}
+                        onClick={() => dropFile(file)}
+                        className="shrink-0 rounded p-0.5 text-[#8d887e] hover:text-white"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
               <textarea
                 ref={box}
                 value={draft}
                 rows={1}
                 placeholder={t.placeholder}
+                onPaste={(event) => {
+                  if (!event.clipboardData.files.length) return;
+                  event.preventDefault();
+                  void upload(event.clipboardData.files);
+                }}
                 onChange={(event) => {
                   setDraft(event.target.value);
                   event.target.style.height = 'auto';
@@ -804,6 +971,25 @@ export default function AthenaApp() {
                 className="max-h-[200px] w-full resize-none bg-transparent px-2 py-2 text-[15.5px] outline-none placeholder:text-[#8d887e]"
               />
               <div className="flex items-center gap-1 pb-1">
+                <input
+                  ref={picker}
+                  type="file"
+                  multiple
+                  accept={ATTACHMENT_ACCEPT}
+                  className="hidden"
+                  onChange={(event) => {
+                    if (event.target.files) void upload(event.target.files);
+                    event.target.value = '';
+                  }}
+                />
+                <button
+                  type="button"
+                  title={t.attach}
+                  onClick={() => picker.current?.click()}
+                  className="rounded-full p-2 text-[#8d887e] hover:bg-white/5 hover:text-white"
+                >
+                  <Paperclip className="h-4 w-4" />
+                </button>
                 <button
                   type="button"
                   title={t.web}
@@ -839,7 +1025,7 @@ export default function AthenaApp() {
                   <button
                     type="button"
                     onClick={() => void send()}
-                    disabled={!draft.trim()}
+                    disabled={!canSend}
                     className="flex h-8 w-8 items-center justify-center rounded-full bg-[#c96442] text-white disabled:bg-white/10 disabled:text-[#8d887e]"
                   >
                     <ArrowUp className="h-4 w-4" />
@@ -950,6 +1136,50 @@ function SideButton({
       {label}
     </button>
   );
+}
+
+function SentAttachments({ items, scanned }: { items: AttachmentMeta[]; scanned: string }) {
+  return (
+    <div className="flex flex-wrap justify-end gap-2">
+      {items.map((item) => {
+        const href = `/api/lab/athena/attachments/${item.id}`;
+        if (item.kind === 'image') {
+          return (
+            <a key={item.id} href={href} target="_blank" rel="noreferrer" title={item.name}>
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img src={href} alt={item.name} className="h-28 max-w-[220px] rounded-xl border border-white/10 object-cover" />
+            </a>
+          );
+        }
+        return (
+          <a
+            key={item.id}
+            href={href}
+            target="_blank"
+            rel="noreferrer"
+            title={item.native ? scanned : item.name}
+            className="flex max-w-[260px] items-center gap-2 rounded-xl border border-white/10 bg-[#2c2b28] px-3 py-2 text-[13px] text-[#d9d4c8] hover:bg-white/5"
+          >
+            <FileText className="h-4 w-4 shrink-0 text-[#e7b5a2]" />
+            <span className="min-w-0">
+              <span className="block truncate">{item.name}</span>
+              <span className="block text-[11px] text-[#8d887e]">
+                {[item.pages ? `${item.pages} p.` : null, formatSize(item.size), item.native ? 'scan' : null]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </span>
+            </span>
+          </a>
+        );
+      })}
+    </div>
+  );
+}
+
+function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 function AnswerCaption({ message, locale }: { message: Msg; locale: Locale }) {

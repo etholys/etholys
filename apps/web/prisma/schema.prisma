@@ -4459,6 +4459,29 @@ model LabAthenaMessage {
   replaced         Boolean       @default(false)
   createdAt        DateTime      @default(now())
   chat             LabAthenaChat @relation(fields: [chatId], references: [id], onDelete: Cascade)
+  attachments      LabAthenaAttachment[]
 
   @@index([chatId, createdAt])
+}
+
+/// Anexo de uma mensagem da Athena. Fica na base de dados (o disco do contentor perde-se no deploy).
+/// messageId null = carregado no composer e ainda não enviado.
+model LabAthenaAttachment {
+  id        String            @id @default(cuid())
+  ownerId   String
+  messageId String?
+  name      String
+  mimeType  String
+  size      Int
+  /// image | pdf | text (lib/lab-athena/attachments.ts)
+  kind      String
+  /// Texto extraído. Quando existe é isto que vai ao modelo; PDF sem texto vai nativo.
+  text      String?           @db.Text
+  pages     Int?
+  data      Bytes
+  createdAt DateTime          @default(now())
+  message   LabAthenaMessage? @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  @@index([messageId])
+  @@index([ownerId, createdAt])
 }

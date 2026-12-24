@@ -108,13 +108,15 @@ function normalize(text: string): string {
  */
 export function classifyAthenaTask(opts: {
   content: string;
+  /** Tamanho dos anexos da mensagem: conta no comprimento, mas não é lido pelas regras. */
+  extraChars?: number;
   webSearch: boolean;
   previous?: AutoPick | null;
   contextChars?: number;
 }): Profile | 'followUp' {
   const raw = opts.content.trim();
   const text = normalize(raw);
-  const len = raw.length;
+  const len = raw.length + (opts.extraChars ?? 0);
 
   if (GREETING.test(text)) return 'quick';
 
@@ -155,6 +157,7 @@ function pick(candidates: Candidate[], available: (model: AssistantModel) => boo
 
 export function routeAthenaTurn(opts: {
   content: string;
+  extraChars?: number;
   webSearch: boolean;
   providers: { anthropic: boolean; gemini: boolean };
   previous?: AutoPick | null;

@@ -13,6 +13,14 @@ import {
 } from '../../lib/lab-athena/parse';
 import { usageFromAnthropicResponse, usageFromGeminiMetadata } from '../../lib/llm-usage';
 import { buildUsageReport, type UsageRow } from '../../lib/lab-athena/usage-report';
+import {
+  anthropicBlocks,
+  attachmentWeight,
+  classifyAttachment,
+  fitAttachments,
+  geminiParts,
+  pdfTextIsUsable,
+} from '../../lib/lab-athena/attachments';
 
 test('defaults to Sonnet 5.5 at medium effort', () => {
   const choice = resolveModelChoice(undefined, undefined);
@@ -288,6 +296,60 @@ test('skips Gemini thoughts and keeps the answer plus the query', () => {
     { type: 'text', text: 'Resposta' },
     { type: 'search', query: 'etholys' },
   ]);
+});
+
+test('accepts attachments by extension and spots scanned PDFs', () => {
+  assert.deepEqual(classifyAttachment('Relatório.PDF'), { kind: 'pdf', mimeType: 'application/pdf' });
+  assert.equal(classifyAttachment('foto.jpeg')?.kind, 'image');
+  assert.equal(classifyAttachment('contas.xlsx')?.kind, 'text');
+  assert.equal(classifyAttachment('script.exe'), null);
+  assert.equal(classifyAttachment('desenho.svg'), null);
+  assert.equal(pdfTextIsUsable('x'.repeat(1200), 10), true);
+  assert.equal(pdfTextIsUsable('Página 1 Página 2', 10), false);
+});
+
+test('keeps an attachment-only turn and sends files before the text', () => {
+  const turns = coalesceTurns([
+    { role: 'user', content: '', attachments: [{ kind: 'text', name: 'a.csv', text: 'x,y' }] },
+    { role: 'assistant', content: 'Li o CSV.' },
+    { role: 'user', content: 'E esta imagem?', attachments: [{ kind: 'image', name: 'p.png', mimeType: 'image/png', base64: 'AAAA' }] },
+  ]);
+  assert.equal(turns.length, 3);
+  assert.equal(turns[0].attachments?.[0].name, 'a.csv');
+
+  const blocks = anthropicBlocks(turns[2]);
+  assert.equal(blocks[0].type, 'image');
+  assert.deepEqual(blocks[1], { type: 'text', text: 'E esta imagem?' });
+
+  const parts = geminiParts(turns[0]);
+  assert.match(String(parts[0].text), /<anexo nome="a.csv">/);
+});
+
+test('drops the oldest attachments when the request gets too big', () => {
+  const big = (name: string) => ({ kind: 'text' as const, name, text: 'x'.repeat(600) });
+  const fitted = fitAttachments(
+    [
+      { role: 'user', content: 'antigo', attachments: [big('velho.txt')] },
+      { role: 'assistant', content: 'ok' },
+      { role: 'user', content: 'novo', attachments: [big('novo.txt')] },
+    ],
+    { textChars: 1000, binaryBytes: 1000 },
+  );
+  assert.equal(fitted[0].attachments?.[0].kind, 'omitted');
+  assert.equal(fitted[2].attachments?.[0].kind, 'text');
+  assert.match(String(anthropicBlocks(fitted[0])[0].text), /omitido/);
+});
+
+test('Auto weighs attachments: a long document goes to the long-context model', () => {
+  const doc = [{ kind: 'text' as const, name: 'edital.pdf', text: 'y'.repeat(40_000) }];
+  const route = routeAthenaTurn({
+    content: 'Resume isto',
+    extraChars: attachmentWeight(doc),
+    webSearch: false,
+    providers: { anthropic: true, gemini: true },
+  });
+  assert.equal(route.reason, 'longInput');
+  assert.equal(attachmentWeight([{ kind: 'pdf', name: 's.pdf', mimeType: 'application/pdf', base64: '', pages: 3 }]), 6000);
 });
 
 test('explains a missing model without dumping the provider body', () => {

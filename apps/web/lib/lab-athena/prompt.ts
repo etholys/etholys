@@ -1,3 +1,5 @@
+import { anthropicBlocks, type TurnAttachment, type TurnMessage } from '@/lib/lab-athena/attachments';
+
 export function titleFromMessage(text: string): string {
   const line = text.replace(/\s+/g, ' ').trim();
   if (!line) return 'Nova conversa';
@@ -15,6 +17,7 @@ export function buildAthenaSystemPrompt(opts: {
     'Ajudas a pensar, escrever, pesquisar, comparar, planear e organizar. Responde na língua da última mensagem da pessoa.',
     'Sê concreta. Usa listas e títulos quando organizam a resposta, e prosa quando a pergunta é curta.',
     'Não inventes citações, números, domínios, processos ou registos oficiais. Se não verificaste, diz o que falta confirmar.',
+    'Ficheiros que a pessoa anexa chegam como <anexo nome="…">, como imagem ou como documento PDF. Baseia-te neles quando a pergunta for sobre eles e cita o nome do anexo quando ajudar.',
   ];
   if (opts.webSearch) {
     lines.push(
@@ -39,15 +42,17 @@ export function buildAthenaSystemPrompt(opts: {
  * Dois pontos de cache: o system (fixo por projeto) e a última mensagem. No turno seguinte a API
  * reencontra o prefixo anterior e cobra o histórico a ~10% do preço de entrada.
  */
-export function anthropicCachedPayload(system: string, messages: Array<{ role: 'user' | 'assistant'; content: string }>) {
+export function anthropicCachedPayload(system: string, messages: TurnMessage[]) {
   const ephemeral = { type: 'ephemeral' as const };
   return {
     system: [{ type: 'text', text: system, cache_control: ephemeral }],
-    messages: messages.map((m, i) =>
-      i === messages.length - 1
-        ? { role: m.role, content: [{ type: 'text', text: m.content, cache_control: ephemeral }] }
-        : { role: m.role, content: m.content },
-    ),
+    messages: messages.map((m, i) => {
+      const last = i === messages.length - 1;
+      if (!last && !m.attachments?.length) return { role: m.role, content: m.content };
+      const blocks = anthropicBlocks(m);
+      if (last && blocks.length) blocks[blocks.length - 1] = { ...blocks[blocks.length - 1], cache_control: ephemeral };
+      return { role: m.role, content: blocks };
+    }),
   };
 }
 
@@ -66,20 +71,26 @@ export const TURN_LIMITS: Record<'anthropic' | 'gemini', TurnLimits> = {
   gemini: { lastChars: 100_000, historyChars: 100_000, totalChars: 800_000 },
 };
 
+/** Os anexos não contam para estes limites; têm orçamento próprio (attachments.ts fitAttachments). */
 export function coalesceTurns(
-  messages: Array<{ role: string; content: string }>,
+  messages: Array<{ role: string; content: string; attachments?: TurnAttachment[] }>,
   limits: TurnLimits = TURN_LIMITS.anthropic,
-): Array<{ role: 'user' | 'assistant'; content: string }> {
-  let out: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+): TurnMessage[] {
+  let out: TurnMessage[] = [];
   messages.forEach((message, index) => {
     const role = message.role === 'assistant' ? 'assistant' : message.role === 'user' ? 'user' : null;
     if (!role) return;
     const cap = index === messages.length - 1 ? limits.lastChars : limits.historyChars;
     const text = message.content.trim().slice(0, cap);
-    if (!text) return;
+    const attachments = role === 'user' ? message.attachments ?? [] : [];
+    if (!text && !attachments.length) return;
     const prev = out[out.length - 1];
-    if (prev && prev.role === role) prev.content = `${prev.content}\n\n${text}`;
-    else out.push({ role, content: text });
+    if (prev && prev.role === role) {
+      prev.content = [prev.content, text].filter(Boolean).join('\n\n');
+      if (attachments.length) prev.attachments = [...(prev.attachments ?? []), ...attachments];
+    } else {
+      out.push({ role, content: text, ...(attachments.length ? { attachments } : {}) });
+    }
   });
   out = out.slice(-40);
   let total = out.reduce((sum, turn) => sum + turn.content.length, 0);

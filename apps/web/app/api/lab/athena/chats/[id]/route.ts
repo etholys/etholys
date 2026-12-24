@@ -2,6 +2,7 @@ export const dynamic = 'force-dynamic';
 
 import { NextResponse } from 'next/server';
 import { requireLabAccessForSession } from '@/lib/lab/access';
+import { attachmentMetaByMessage } from '@/lib/lab-athena/attachments-store';
 import { resolveChatModel } from '@/lib/lab-athena/models';
 import { prisma } from '@/lib/prisma';
 
@@ -37,7 +38,13 @@ export async function GET(_req: Request, { params }: Ctx) {
       createdAt: true,
     },
   });
-  return NextResponse.json({ chat, messages });
+  const files = await attachmentMetaByMessage(
+    messages.filter((message: { role: string }) => message.role === 'user').map((message: { id: string }) => message.id),
+  );
+  return NextResponse.json({
+    chat,
+    messages: messages.map((message: (typeof messages)[number]) => ({ ...message, attachments: files.get(message.id) ?? [] })),
+  });
 }
 
 export async function PATCH(req: Request, { params }: Ctx) {
