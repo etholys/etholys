@@ -93,6 +93,12 @@ type Usage = {
   costUsd: number | null;
 };
 
+type Budget = {
+  spentUsd: number;
+  limitUsd: number | null;
+  status: 'open' | 'near' | 'over';
+};
+
 type StoredMessage = Partial<Usage> & {
   id: string;
   role: string;
@@ -145,6 +151,8 @@ const COPY: Record<Locale, Record<string, string>> = {
     remove: 'Tirar',
     scanned: 'PDF digitalizado: vai como imagem e custa mais',
     tooMany: 'No máximo 5 anexos por mensagem.',
+    budgetNear: 'Perto do limite deste mês ({spent} de {limit}). O Auto deixa de usar Opus e Fable.',
+    budgetOver: 'Limite deste mês atingido ({spent} de {limit}). A Athena volta no dia 1.',
   },
   es: {
     new: 'Crear',
@@ -185,6 +193,8 @@ const COPY: Record<Locale, Record<string, string>> = {
     remove: 'Quitar',
     scanned: 'PDF escaneado: va como imagen y cuesta más',
     tooMany: 'Máximo 5 adjuntos por mensaje.',
+    budgetNear: 'Cerca del límite de este mes ({spent} de {limit}). Auto deja de usar Opus y Fable.',
+    budgetOver: 'Límite de este mes alcanzado ({spent} de {limit}). Athena vuelve el día 1.',
   },
   en: {
     new: 'New',
@@ -225,6 +235,8 @@ const COPY: Record<Locale, Record<string, string>> = {
     remove: 'Remove',
     scanned: 'Scanned PDF: sent as images, costs more',
     tooMany: 'Up to 5 attachments per message.',
+    budgetNear: 'Close to this month’s limit ({spent} of {limit}). Auto stops using Opus and Fable.',
+    budgetOver: 'This month’s limit is reached ({spent} of {limit}). Athena returns on the 1st.',
   },
 };
 
@@ -287,6 +299,7 @@ export default function AthenaApp() {
   const [projectNotes, setProjectNotes] = useState('');
   const [files, setFiles] = useState<ComposerFile[]>([]);
   const [dragging, setDragging] = useState(false);
+  const [budget, setBudget] = useState<Budget | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
   const scroller = useRef<HTMLDivElement | null>(null);
@@ -295,7 +308,7 @@ export default function AthenaApp() {
 
   const readyFiles = files.filter((file) => file.status === 'ready' && file.meta);
   const uploading = files.some((file) => file.status === 'uploading');
-  const canSend = !streaming && !uploading && (!!draft.trim() || readyFiles.length > 0);
+  const canSend = !streaming && !uploading && budget?.status !== 'over' && (!!draft.trim() || readyFiles.length > 0);
 
   const auto = isAutoModel(modelId);
   const model = findAssistantModel(modelId) ?? ASSISTANT_MODELS[2];
@@ -309,6 +322,7 @@ export default function AthenaApp() {
     setProviders(data.providers);
     setChats(data.chats || []);
     setProjects(data.projects || []);
+    setBudget(data.budget ?? null);
     setReady(true);
   }, []);
 
@@ -578,6 +592,7 @@ export default function AthenaApp() {
       abortRef.current = null;
       setMessages((prev) => prev.filter((message) => message.id !== pending || message.content || message.searchQueries.length));
     }
+    void load();
     return saved;
   }
 
@@ -872,6 +887,8 @@ export default function AthenaApp() {
                           {message.rating === -1 &&
                             message.id === lastAnswerId &&
                             !streaming &&
+                            budget?.status !== 'near' &&
+                            budget?.status !== 'over' &&
                             escalateAthenaPick(message.modelId, providers).length > 0 && (
                               <button
                                 onClick={() => void retry(message.id)}
@@ -900,6 +917,13 @@ export default function AthenaApp() {
                   {t.all}
                 </button>
               </div>
+            )}
+            {budget && budget.limitUsd != null && budget.status !== 'open' && (
+              <p className="mx-auto mb-2 w-full max-w-3xl text-xs text-[#e7b5a2]">
+                {(budget.status === 'over' ? t.budgetOver : t.budgetNear)
+                  .replace('{spent}', `US$ ${budget.spentUsd.toFixed(2)}`)
+                  .replace('{limit}', `US$ ${budget.limitUsd.toFixed(2)}`)}
+              </p>
             )}
             <div
               onDragOver={(event) => {

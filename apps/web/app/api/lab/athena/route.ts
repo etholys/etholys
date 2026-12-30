@@ -4,6 +4,7 @@ import { NextResponse } from 'next/server';
 import { hasGeminiApiKey } from '@/lib/gemini-client';
 import { hasLlmApiKey } from '@/lib/llm-client';
 import { requireLabAccessForSession } from '@/lib/lab/access';
+import { loadUserBudget } from '@/lib/lab-athena/budget-store';
 import { ASSISTANT_MODELS } from '@/lib/lab-athena/models';
 import { prisma } from '@/lib/prisma';
 
@@ -11,7 +12,7 @@ export async function GET() {
   const user = await requireLabAccessForSession();
   if (!user) return NextResponse.json({ error: 'Sem acesso ao Lab.' }, { status: 403 });
 
-  const [chats, projects] = await Promise.all([
+  const [chats, projects, budget] = await Promise.all([
     prisma.labAthenaChat.findMany({
       where: { ownerId: user.userId },
       orderBy: { updatedAt: 'desc' },
@@ -31,6 +32,7 @@ export async function GET() {
       orderBy: { updatedAt: 'desc' },
       select: { id: true, name: true, instructions: true, updatedAt: true },
     }),
+    loadUserBudget(user.userId),
   ]);
 
   return NextResponse.json({
@@ -38,5 +40,6 @@ export async function GET() {
     models: ASSISTANT_MODELS,
     chats,
     projects,
+    budget,
   });
 }

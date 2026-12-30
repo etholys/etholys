@@ -14,6 +14,12 @@ import {
 import { usageFromAnthropicResponse, usageFromGeminiMetadata } from '../../lib/llm-usage';
 import { buildUsageReport, type UsageRow } from '../../lib/lab-athena/usage-report';
 import {
+  budgetState,
+  capPicksForBudget,
+  parseBudgetUsd,
+  resolveMonthlyLimit,
+} from '../../lib/lab-athena/budget';
+import {
   anthropicBlocks,
   attachmentWeight,
   classifyAttachment,
@@ -350,6 +356,40 @@ test('Auto weighs attachments: a long document goes to the long-context model', 
   });
   assert.equal(route.reason, 'longInput');
   assert.equal(attachmentWeight([{ kind: 'pdf', name: 's.pdf', mimeType: 'application/pdf', base64: '', pages: 3 }]), 6000);
+});
+
+test('monthly budget opens, warns at 80% and blocks at the cap', () => {
+  assert.equal(resolveMonthlyLimit({ defaultMonthlyUsd: 20 }), 20);
+  assert.equal(resolveMonthlyLimit({ defaultMonthlyUsd: 20, overrideMonthlyUsd: 5 }), 5);
+  assert.equal(resolveMonthlyLimit({ defaultMonthlyUsd: 20, unlimited: true }), null);
+  assert.equal(budgetState(3, null).status, 'open');
+  assert.equal(budgetState(15.9, 20).status, 'open');
+  assert.equal(budgetState(16, 20).status, 'near');
+  assert.equal(budgetState(20, 20).status, 'over');
+  assert.equal(budgetState(1, 0).status, 'over');
+  assert.equal(parseBudgetUsd(12.345), 12.35);
+  assert.equal(parseBudgetUsd(-1), undefined);
+  assert.equal(parseBudgetUsd(null), null);
+});
+
+test('near the monthly cap, Auto drops Opus and Fable and lowers max effort', () => {
+  const opus = findAssistantModel('claude-opus-5-5')!;
+  const fable = findAssistantModel('claude-fable-5-2')!;
+  const sonnet = findAssistantModel('claude-sonnet-5-5')!;
+  const capped = capPicksForBudget(
+    [
+      { model: fable, effort: 'max' },
+      { model: opus, effort: 'high' },
+      { model: sonnet, effort: 'max' },
+    ],
+    [{ model: sonnet, effort: 'medium' }],
+  );
+  assert.deepEqual(
+    capped.map((pick) => [pick.model.id, pick.effort]),
+    [['claude-sonnet-5-5', 'high']],
+  );
+  const onlyHeavy = capPicksForBudget([{ model: fable, effort: 'high' }], [{ model: sonnet, effort: 'medium' }]);
+  assert.equal(onlyHeavy[0].model.id, 'claude-sonnet-5-5');
 });
 
 test('explains a missing model without dumping the provider body', () => {

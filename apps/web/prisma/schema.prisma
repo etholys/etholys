@@ -126,6 +126,7 @@ model User {
   labAnvilSessionsCreated       LabAnvilSession[]            @relation("LabAnvilSessionCreator")
   labAthenaProjects             LabAthenaProject[]           @relation("LabAthenaProjectOwner")
   labAthenaChats                LabAthenaChat[]              @relation("LabAthenaChatOwner")
+  labAthenaUserBudget           LabAthenaUserBudget?         @relation("LabAthenaUserBudgetOwner")
   studioFoldersCreated          StudioFolder[]               @relation("StudioFolderCreator")
   studioDocumentsCreated        StudioDocument[]             @relation("StudioDocumentCreator")
   studioShares                  StudioShare[]                @relation("StudioShareUser")
@@ -4484,4 +4485,20 @@ model LabAthenaAttachment {
 
   @@index([messageId])
   @@index([ownerId, createdAt])
+}
+
+/// Limite mensal geral da Athena. Uma linha, id = "default". null = sem teto.
+model LabAthenaBudget {
+  id                String   @id
+  defaultMonthlyUsd Float?
+  updatedAt         DateTime @updatedAt
+}
+
+/// Limite próprio. Sem linha = segue o geral. unlimited = sem teto, mesmo com geral definido.
+model LabAthenaUserBudget {
+  userId     String   @id
+  monthlyUsd Float?
+  unlimited  Boolean  @default(false)
+  updatedAt  DateTime @updatedAt
+  user       User     @relation("LabAthenaUserBudgetOwner", fields: [userId], references: [id], onDelete: Cascade)
 }

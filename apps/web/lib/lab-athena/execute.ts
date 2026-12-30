@@ -15,6 +15,14 @@ import {
   type TurnAttachment,
 } from '@/lib/lab-athena/attachments';
 import { linkAttachments, turnAttachmentsByMessage } from '@/lib/lab-athena/attachments-store';
+import {
+  budgetBlockedMessage,
+  budgetPinnedMessage,
+  budgetRetryMessage,
+  capPicksForBudget,
+  isBudgetCappedModel,
+} from '@/lib/lab-athena/budget';
+import { loadUserBudget } from '@/lib/lab-athena/budget-store';
 
 export type AthenaSend = (event: Record<string, unknown>) => void;
 
@@ -57,6 +65,13 @@ export async function executeAthenaTurn(opts: {
     : null;
   if ((opts.chatId || retryOf) && !existing) throw new AthenaTurnError('Conversa não encontrada.');
   const providers = { anthropic: hasLlmApiKey(), gemini: hasGeminiApiKey() };
+  const budget = await loadUserBudget(opts.userId);
+  if (budget.status === 'over') throw new AthenaTurnError(budgetBlockedMessage(budget));
+  if (retryOf && budget.status === 'near') throw new AthenaTurnError(budgetRetryMessage());
+  const requested = resolveChatModel(opts.modelId || existing?.modelId, opts.effort || existing?.effort);
+  if (budget.status === 'near' && !retryOf && !isAutoModel(requested.modelId) && isBudgetCappedModel(requested.modelId)) {
+    throw new AthenaTurnError(budgetPinnedMessage(findAssistantModel(requested.modelId)?.label ?? requested.modelId));
+  }
 
   let escalation: AutoPick[] | null = null;
   if (retryOf && existing) {
@@ -159,6 +174,15 @@ export async function executeAthenaTurn(opts: {
           providers,
         })
       : { picks: [resolveModelChoice(chat.modelId, chat.effort)], reason: null };
+  if (budget.status === 'near') {
+    const standard = routeAthenaTurn({
+      content: 'ajuda',
+      webSearch: false,
+      providers,
+      contextChars: 10_000,
+    });
+    plan.picks = capPicksForBudget(plan.picks, [{ model: standard.model, effort: standard.effort }, ...standard.fallbacks]);
+  }
   const mayFallBack = auto || !!escalation;
 
   let text = '';

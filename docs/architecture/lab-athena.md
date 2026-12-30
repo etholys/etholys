@@ -1,8 +1,8 @@
 # ETHOLYS Lab — Athena (assistente de trabalho)
 
-**Versão:** 0.2  
-**Data:** 2026-12-22  
-**Status:** conversa, projetos, pesquisa web, seletor de modelo, modo Auto  
+**Versão:** 0.3  
+**Data:** 2026-12-30  
+**Status:** conversa, projetos, pesquisa web, seletor de modelo, modo Auto, anexos, limite mensal  
 **Público:** system admin e convidados do Lab  
 
 **Entrada:** [AGENTS.md](../../AGENTS.md) → este ficheiro.
@@ -62,9 +62,20 @@ Clipe no composer, colar (Ctrl+V) ou arrastar: PDF, imagem (png, jpg, webp, gif)
 
 Código: `apps/web/lib/lab-athena/attachments.ts` (puro) e `attachments-store.ts` (servidor).
 
+### Limite mensal
+
+Sem limite definido, ninguém é travado. O system admin define um limite geral em US$ no painel «Uso» e, por pessoa, um limite próprio, «Segue o geral» ou «Sem teto». O gasto é a soma de `costUsd` das respostas do mês civil em UTC, incluindo as refeitas.
+
+- **Abaixo de 80%:** comportamento normal.
+- **A partir de 80%:** o Auto deixa de escolher Opus e Fable e desce esforço Extra/Máximo para Alto. Um modelo Opus ou Fable fixado à mão é recusado, com pedido para escolher Auto ou um modelo mais barato. «Tentar com modelo mais forte» fica escondido.
+- **No limite:** o pedido é recusado antes de gravar a mensagem. Volta no dia 1, ou quando o limite sobe.
+- O ecrã avisa por baixo da conversa quando a pessoa está perto ou no teto. `GET/PATCH /api/lab/athena/budget`.
+
+Código: `apps/web/lib/lab-athena/budget.ts` (puro) e `budget-store.ts` (servidor).
+
 ## Dados
 
-`LabAthenaProject`, `LabAthenaChat`, `LabAthenaMessage`, `LabAthenaAttachment`. Migrações `20261217180000_lab_athena`, `20261222160000_lab_athena_auto`, `20261223130000_lab_athena_usage`, `20261223170000_lab_athena_feedback` e `20261223230000_lab_athena_attachments`. O contentor web aplica `prisma migrate deploy` ao arrancar.
+`LabAthenaProject`, `LabAthenaChat`, `LabAthenaMessage`, `LabAthenaAttachment`, `LabAthenaBudget`, `LabAthenaUserBudget`. Migrações `20261217180000_lab_athena`, `20261222160000_lab_athena_auto`, `20261223130000_lab_athena_usage`, `20261223170000_lab_athena_feedback`, `20261223230000_lab_athena_attachments` e `20261230120000_lab_athena_budget`. O contentor web aplica `prisma migrate deploy` ao arrancar.
 
 ## Fora disto
 

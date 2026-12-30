@@ -7,6 +7,33 @@ import { useEffect, useState, type ReactNode } from 'react';
 type Locale = 'pt' | 'es' | 'en';
 type Bucket = { replies: number; costUsd: number; tokens: number; up: number; down: number; redone: number };
 
+type BudgetMine = {
+  month: string;
+  spentUsd: number;
+  limitUsd: number | null;
+  remainingUsd: number | null;
+  status: 'open' | 'near' | 'over';
+  unlimited: boolean;
+};
+
+type BudgetPerson = {
+  userId: string;
+  name: string;
+  email: string;
+  spentUsd: number;
+  overrideMonthlyUsd: number | null;
+  unlimited: boolean;
+  limitUsd: number | null;
+  status: 'open' | 'near' | 'over';
+};
+
+type BudgetAdmin = {
+  mine: BudgetMine;
+  canEdit?: boolean;
+  defaultMonthlyUsd?: number | null;
+  people?: BudgetPerson[];
+};
+
 type Report = {
   scope: 'me' | 'all';
   canSeeAll: boolean;
@@ -47,6 +74,18 @@ const COPY: Record<Locale, Record<string, string>> = {
     byOwner: 'Por pessoa',
     empty: 'Ainda não há respostas com custo registado neste período.',
     error: 'Não foi possível carregar o uso.',
+    month: 'Este mês',
+    monthHint: 'O gasto do mês civil (UTC) conta para o limite. Sem limite, ninguém é travado.',
+    noLimit: 'Sem limite',
+    ofLimit: '{spent} de {limit}',
+    left: 'Faltam {left}',
+    limits: 'Limites do mês',
+    defaultLimit: 'Limite geral (US$)',
+    saveLimit: 'Guardar',
+    inherit: 'Segue o geral',
+    unlimited: 'Sem teto',
+    personLimit: 'Limite',
+    clearLimit: 'Sem limite geral',
   },
   es: {
     title: 'Uso',
@@ -69,6 +108,18 @@ const COPY: Record<Locale, Record<string, string>> = {
     byOwner: 'Por persona',
     empty: 'Todavía no hay respuestas con costo registrado en este período.',
     error: 'No se pudo cargar el uso.',
+    month: 'Este mes',
+    monthHint: 'El gasto del mes civil (UTC) cuenta para el límite. Sin límite, nadie queda bloqueado.',
+    noLimit: 'Sin límite',
+    ofLimit: '{spent} de {limit}',
+    left: 'Quedan {left}',
+    limits: 'Límites del mes',
+    defaultLimit: 'Límite general (US$)',
+    saveLimit: 'Guardar',
+    inherit: 'Sigue el general',
+    unlimited: 'Sin techo',
+    personLimit: 'Límite',
+    clearLimit: 'Sin límite general',
   },
   en: {
     title: 'Usage',
@@ -91,6 +142,18 @@ const COPY: Record<Locale, Record<string, string>> = {
     byOwner: 'By person',
     empty: 'No replies with recorded cost in this period yet.',
     error: 'Could not load usage.',
+    month: 'This month',
+    monthHint: 'Spend in the UTC calendar month counts toward the limit. With no limit, nobody is blocked.',
+    noLimit: 'No limit',
+    ofLimit: '{spent} of {limit}',
+    left: '{left} left',
+    limits: 'Monthly limits',
+    defaultLimit: 'Default limit (US$)',
+    saveLimit: 'Save',
+    inherit: 'Uses the default',
+    unlimited: 'No cap',
+    personLimit: 'Limit',
+    clearLimit: 'No default limit',
   },
 };
 
@@ -110,6 +173,8 @@ export function AthenaUsage({ locale }: { locale: Locale }) {
   const [days, setDays] = useState(30);
   const [scope, setScope] = useState<'me' | 'all'>('me');
   const [report, setReport] = useState<Report | null>(null);
+  const [budget, setBudget] = useState<BudgetAdmin | null>(null);
+  const [defaultDraft, setDefaultDraft] = useState('');
   const [error, setError] = useState(false);
 
   useEffect(() => {
@@ -123,6 +188,33 @@ export function AthenaUsage({ locale }: { locale: Locale }) {
       live = false;
     };
   }, [days, scope]);
+
+  useEffect(() => {
+    let live = true;
+    fetch('/api/lab/athena/budget')
+      .then((response) => (response.ok ? response.json() : Promise.reject()))
+      .then((data: BudgetAdmin) => {
+        if (!live) return;
+        setBudget(data);
+        setDefaultDraft(data.defaultMonthlyUsd == null ? '' : String(data.defaultMonthlyUsd));
+      })
+      .catch(() => undefined);
+    return () => {
+      live = false;
+    };
+  }, []);
+
+  async function saveBudget(body: Record<string, unknown>) {
+    const response = await fetch('/api/lab/athena/budget', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) return;
+    const data = (await response.json()) as BudgetAdmin;
+    setBudget(data);
+    setDefaultDraft(data.defaultMonthlyUsd == null ? '' : String(data.defaultMonthlyUsd));
+  }
 
   const intlLocale = locale === 'pt' ? 'pt-PT' : locale === 'es' ? 'es-ES' : 'en-US';
   const count = new Intl.NumberFormat(intlLocale, { notation: 'compact', maximumFractionDigits: 1 });
@@ -151,6 +243,61 @@ export function AthenaUsage({ locale }: { locale: Locale }) {
 
       {error && <p className="mt-6 text-sm text-[#e7b5a2]">{t.error}</p>}
       {!error && !report && <p className="mt-6 text-sm text-[#8d887e]">…</p>}
+
+      {budget?.mine && (
+        <div className="mt-5 rounded-2xl border border-white/10 bg-[#2a2926] p-4">
+          <p className="text-[11px] uppercase tracking-wide text-[#8d887e]">{t.month}</p>
+          <p className="mt-1 text-lg font-semibold">
+            {budget.mine.limitUsd == null
+              ? `${usd(budget.mine.spentUsd)} · ${t.noLimit}`
+              : t.ofLimit.replace('{spent}', usd(budget.mine.spentUsd)).replace('{limit}', usd(budget.mine.limitUsd))}
+          </p>
+          {budget.mine.remainingUsd != null && (
+            <p className={`mt-1 text-xs ${budget.mine.status === 'open' ? 'text-[#b7b2a8]' : 'text-[#e7b5a2]'}`}>
+              {t.left.replace('{left}', usd(budget.mine.remainingUsd))}
+            </p>
+          )}
+          <p className="mt-1 text-xs text-[#8d887e]">{t.monthHint}</p>
+        </div>
+      )}
+
+      {budget?.canEdit && (
+        <Section title={t.limits}>
+          <form
+            className="mb-3 flex flex-wrap items-end gap-2"
+            onSubmit={(event) => {
+              event.preventDefault();
+              const trimmed = defaultDraft.trim();
+              void saveBudget({ defaultMonthlyUsd: trimmed === '' ? null : Number(trimmed) });
+            }}
+          >
+            <label className="text-xs text-[#b7b2a8]">
+              {t.defaultLimit}
+              <input
+                value={defaultDraft}
+                onChange={(event) => setDefaultDraft(event.target.value)}
+                inputMode="decimal"
+                className="mt-1 block w-32 rounded-lg border border-white/10 bg-[#1f1e1c] px-2 py-1 text-sm text-white"
+              />
+            </label>
+            <button type="submit" className="rounded-lg bg-white px-3 py-1 text-sm text-black">
+              {t.saveLimit}
+            </button>
+            <button
+              type="button"
+              onClick={() => void saveBudget({ defaultMonthlyUsd: null })}
+              className="rounded-lg px-2 py-1 text-xs text-[#8d887e] hover:text-white"
+            >
+              {t.clearLimit}
+            </button>
+          </form>
+          <div className="overflow-hidden rounded-2xl border border-white/10">
+            {(budget.people ?? []).map((person) => (
+              <PersonLimit key={person.userId} person={person} t={t} onSave={saveBudget} />
+            ))}
+          </div>
+        </Section>
+      )}
 
       {report && totals && (
         <>
@@ -243,6 +390,66 @@ export function AthenaUsage({ locale }: { locale: Locale }) {
           )}
         </>
       )}
+    </div>
+  );
+}
+
+function PersonLimit({
+  person,
+  t,
+  onSave,
+}: {
+  person: BudgetPerson;
+  t: Record<string, string>;
+  onSave: (body: Record<string, unknown>) => Promise<void>;
+}) {
+  const [draft, setDraft] = useState(person.overrideMonthlyUsd == null ? '' : String(person.overrideMonthlyUsd));
+  useEffect(() => {
+    setDraft(person.overrideMonthlyUsd == null ? '' : String(person.overrideMonthlyUsd));
+  }, [person.overrideMonthlyUsd, person.unlimited]);
+
+  return (
+    <div className="flex flex-wrap items-center gap-2 border-b border-white/5 px-3 py-2 text-sm last:border-0">
+      <span className="min-w-0 flex-1 truncate" title={person.email}>
+        {person.name}
+      </span>
+      <span className={`w-24 text-right text-xs ${person.status === 'open' ? 'text-[#b7b2a8]' : 'text-[#e7b5a2]'}`}>
+        {usd(person.spentUsd)}
+      </span>
+      <input
+        value={draft}
+        disabled={person.unlimited}
+        onChange={(event) => setDraft(event.target.value)}
+        placeholder={person.limitUsd == null ? t.noLimit : String(person.limitUsd)}
+        inputMode="decimal"
+        aria-label={t.personLimit}
+        className="w-20 rounded-lg border border-white/10 bg-[#1f1e1c] px-2 py-1 text-right text-xs text-white disabled:opacity-40"
+      />
+      <button
+        type="button"
+        onClick={() => {
+          const trimmed = draft.trim();
+          if (!trimmed) void onSave({ userId: person.userId, inherit: true });
+          else void onSave({ userId: person.userId, monthlyUsd: Number(trimmed) });
+        }}
+        className="text-xs text-[#d9d4c8] hover:text-white"
+      >
+        {t.saveLimit}
+      </button>
+      <button
+        type="button"
+        onClick={() => void onSave({ userId: person.userId, inherit: true })}
+        className="text-xs text-[#8d887e] hover:text-white"
+      >
+        {t.inherit}
+      </button>
+      <button
+        type="button"
+        onClick={() => void onSave({ userId: person.userId, unlimited: true })}
+        className={`text-xs ${person.unlimited ? 'text-white' : 'text-[#8d887e] hover:text-white'}`}
+      >
+        {t.unlimited}
+      </button>
     </div>
   );
 }
