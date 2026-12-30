@@ -34,6 +34,7 @@ import {
   type WorkspaceAccessMode,
 } from '@/lib/platform-access';
 import type { WorkspaceSystemKey, WorkspaceToolKey } from '@/lib/integrated-workspace-shared';
+import { INTERNAL_SCOPE_FETCH_MS, isInternalApiPath, tokenMissingAccessClaims } from '@/lib/middleware-scope';
 
 const PAGE_PREFIXES = [
   '/hub',
@@ -107,6 +108,22 @@ type WorkspaceScope = {
   homePath: string;
 };
 
+async function fetchInternal(req: NextRequest, pathAndQuery: string): Promise<Response | null> {
+  try {
+    const checkUrl = new URL(pathAndQuery, req.nextUrl.origin);
+    const res = await fetch(checkUrl.toString(), {
+      headers: { cookie: req.headers.get('cookie') ?? '' },
+      cache: 'no-store',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(INTERNAL_SCOPE_FETCH_MS),
+    });
+    return res;
+  } catch (e) {
+    console.error('[middleware] internal fetch failed', pathAndQuery, e);
+    return null;
+  }
+}
+
 async function resolveForgeScope(req: NextRequest, token: AccessToken): Promise<ForgeScope | null> {
   // Platform admin / full workspace never entra em course_only
   if (token.platformAdmin || token.workspaceAccessMode === 'full') {
@@ -127,16 +144,20 @@ async function resolveForgeScope(req: NextRequest, token: AccessToken): Promise<
   }
 
   try {
-    const checkUrl = new URL('/api/internal/forge-scope', req.nextUrl.origin);
-    const res = await fetch(checkUrl.toString(), {
-      headers: { cookie: req.headers.get('cookie') ?? '' },
-      cache: 'no-store',
-    });
-    if (!res.ok) return null;
+    const res = await fetchInternal(req, '/api/internal/forge-scope');
+    if (!res?.ok) {
+      // Sessão sem claims: fallback seguro (não prender no curso) em vez de voltar a tentar.
+      if (tokenMissingAccessClaims(token)) {
+        return { mode: 'organization', allowedCourseIds: [], homePath: '/hub' };
+      }
+      return null;
+    }
     return (await res.json()) as ForgeScope;
   } catch (e) {
     console.error('[middleware] forge-scope check failed', e);
-    return null;
+    return tokenMissingAccessClaims(token)
+      ? { mode: 'organization', allowedCourseIds: [], homePath: '/hub' }
+      : null;
   }
 }
 
@@ -154,16 +175,19 @@ async function resolveWorkspaceScope(req: NextRequest, token: AccessToken): Prom
   }
 
   try {
-    const checkUrl = new URL('/api/internal/workspace-scope', req.nextUrl.origin);
-    const res = await fetch(checkUrl.toString(), {
-      headers: { cookie: req.headers.get('cookie') ?? '' },
-      cache: 'no-store',
-    });
-    if (!res.ok) return null;
+    const res = await fetchInternal(req, '/api/internal/workspace-scope');
+    if (!res?.ok) {
+      if (tokenMissingAccessClaims(token)) {
+        return { mode: 'full', allowedSystems: [], allowedTools: [], homePath: '/hub' };
+      }
+      return null;
+    }
     return (await res.json()) as WorkspaceScope;
   } catch (e) {
     console.error('[middleware] workspace-scope check failed', e);
-    return null;
+    return tokenMissingAccessClaims(token)
+      ? { mode: 'full', allowedSystems: [], allowedTools: [], homePath: '/hub' }
+      : null;
   }
 }
 
@@ -192,12 +216,8 @@ async function enforceStudioShareOnlyScope(
     // Pode estar desatualizado no JWT — confirmar via API só se não for member explícito
     if (mode === 'member') return null;
     try {
-      const checkUrl = new URL('/api/internal/studio-scope', req.nextUrl.origin);
-      const res = await fetch(checkUrl.toString(), {
-        headers: { cookie: req.headers.get('cookie') ?? '' },
-        cache: 'no-store',
-      });
-      if (!res.ok) return null;
+      const res = await fetchInternal(req, '/api/internal/studio-scope');
+      if (!res?.ok) return null;
       const scope = (await res.json()) as {
         mode?: string;
         targets?: StudioShareTargetRef[];
@@ -246,12 +266,8 @@ async function enforceWorkShareOnlyScope(
   if (mode !== 'share_only') {
     if (mode === 'member') return null;
     try {
-      const checkUrl = new URL('/api/internal/work-scope', req.nextUrl.origin);
-      const res = await fetch(checkUrl.toString(), {
-        headers: { cookie: req.headers.get('cookie') ?? '' },
-        cache: 'no-store',
-      });
-      if (!res.ok) return null;
+      const res = await fetchInternal(req, '/api/internal/work-scope');
+      if (!res?.ok) return null;
       const scope = (await res.json()) as {
         mode?: string;
         folderIds?: string[];
@@ -302,12 +318,8 @@ async function resolveSiepGuestScope(
   }
 
   try {
-    const checkUrl = new URL('/api/internal/siep-scope', req.nextUrl.origin);
-    const res = await fetch(checkUrl.toString(), {
-      headers: { cookie: req.headers.get('cookie') ?? '' },
-      cache: 'no-store',
-    });
-    if (!res.ok) return null;
+    const res = await fetchInternal(req, '/api/internal/siep-scope');
+    if (!res?.ok) return null;
     const scope = (await res.json()) as {
       mode?: string;
       allowedProjectIds?: string[];
@@ -518,16 +530,17 @@ async function enforceApiLicense(
   }
 
   try {
-    const checkUrl = new URL('/api/internal/system-license', req.nextUrl.origin);
-    checkUrl.searchParams.set('system', system);
+    const licensePath = new URL('/api/internal/system-license', 'http://internal.local');
+    licensePath.searchParams.set('system', system);
     const companyId = req.nextUrl.searchParams.get('companyId');
-    if (companyId) checkUrl.searchParams.set('companyId', companyId);
+    if (companyId) licensePath.searchParams.set('companyId', companyId);
 
-    const licenseRes = await fetch(checkUrl.toString(), {
-      headers: { cookie: req.headers.get('cookie') ?? '' },
-      cache: 'no-store',
-    });
+    const licenseRes = await fetchInternal(req, `${licensePath.pathname}${licensePath.search}`);
 
+    if (!licenseRes) {
+      console.error('[middleware] license check failed — allowing request');
+      return null;
+    }
     if (licenseRes.status === 403) {
       const body = await licenseRes.text();
       return new NextResponse(body, { status: 403, headers: { 'content-type': 'application/json' } });
@@ -549,6 +562,12 @@ export async function middleware(req: NextRequest) {
     return NextResponse.next();
   }
 
+  // Estas rotas autenticam-se sozinhas. Sem esta isenção, um JWT sem claims
+  // faz o middleware chamar-se a si próprio até esgotar recursos.
+  if (isInternalApiPath(pathname)) {
+    return NextResponse.next();
+  }
+
   // Um único decode JWT por pedido (antes: até 5× getToken nas enforcement chains).
   const token = (await getToken({
     req,
@@ -560,7 +579,7 @@ export async function middleware(req: NextRequest) {
       return NextResponse.redirect(new URL('/', req.url));
     }
     const loginUrl = new URL('/login', req.url);
-    loginUrl.searchParams.set('callbackUrl', pathname);
+    loginUrl.searchParams.set('callbackUrl', `${pathname}${req.nextUrl.search}`);
     return NextResponse.redirect(loginUrl);
   }
 

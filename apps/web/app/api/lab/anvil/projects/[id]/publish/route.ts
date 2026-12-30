@@ -8,9 +8,11 @@ import {
   openPullRequestFromProject,
   triggerContaboDeploy,
 } from '@/lib/lab-anvil/git-sync';
-import { usesRunnerWorkspace } from '@/lib/lab-anvil/runner/workspace';
+import { usesRunnerWorkspace, projectRepoUrl, sessionBranch } from '@/lib/lab-anvil/runner/workspace';
 import { evaluateWorkspaceGate, publishSessionWorkspace } from '@/lib/lab-anvil/runner/publish';
 import { longJsonResponse } from '@/lib/lab-anvil/long-response';
+import { findPullRequestForHead, getPullRequest, parseGithubRepoUrl } from '@/lib/lab-anvil/github';
+import { classifyGithubPull, type AnvilPrState } from '@/lib/lab-anvil/pr-state';
 
 type Ctx = { params: Promise<{ id: string }> };
 
@@ -34,6 +36,40 @@ async function runnerSessionFor(projectId: string, sessionId: string | null | un
   return usesRunnerWorkspace(session.project) ? session : null;
 }
 
+async function resolveSessionPrState(opts: {
+  repoUrl: string | null;
+  defaultBranch?: string | null;
+  workspaceKind: string;
+  relation?: string | null;
+  sessionId?: string | null;
+  lastGit?: { prNumber?: number; prUrl?: string; branch?: string; sessionId?: string } | null;
+}): Promise<AnvilPrState | null> {
+  try {
+    const ref = parseGithubRepoUrl(projectRepoUrl(opts));
+    const base = opts.defaultBranch || 'main';
+    let pull = null;
+    if (opts.sessionId) {
+      pull = await findPullRequestForHead(ref, sessionBranch(opts.sessionId), base);
+    }
+    if (!pull && opts.lastGit?.prNumber && (!opts.sessionId || !opts.lastGit.sessionId || opts.lastGit.sessionId === opts.sessionId)) {
+      pull = await getPullRequest(ref, opts.lastGit.prNumber);
+    } else if (pull?.number) {
+      pull = (await getPullRequest(ref, pull.number)) || pull;
+    }
+    if (!pull) return null;
+    const state = classifyGithubPull(pull);
+    return {
+      number: pull.number,
+      url: pull.html_url,
+      state,
+      merged: state === 'merged',
+      title: pull.title,
+    };
+  } catch {
+    return null;
+  }
+}
+
 /** GET — estado do gate (sem side effects). `?sessionId=` usa o diff real do workspace. */
 export async function GET(req: Request, ctx: Ctx) {
   const access = await requireAnvilAccess();
@@ -50,9 +86,22 @@ export async function GET(req: Request, ctx: Ctx) {
     select: { memoryJson: true },
   });
   const lastVerify = (agent?.memoryJson as { lastVerify?: unknown })?.lastVerify;
+  const lastGit = (agent?.memoryJson as { lastGit?: { prNumber?: number; prUrl?: string; branch?: string; sessionId?: string } })
+    ?.lastGit;
 
   const sessionId = new URL(req.url).searchParams.get('sessionId');
   const runnerSession = await runnerSessionFor(projectId, sessionId).catch(() => null);
+  const project = await prisma.labAnvilProject.findUnique({
+    where: { id: projectId },
+    select: { repoUrl: true, defaultBranch: true, workspaceKind: true, relation: true },
+  });
+  const pr = project
+    ? await resolveSessionPrState({
+        ...project,
+        sessionId: runnerSession?.id || sessionId,
+        lastGit,
+      })
+    : null;
   if (runnerSession) {
     try {
       const { gate, status } = await evaluateWorkspaceGate({
@@ -60,10 +109,10 @@ export async function GET(req: Request, ctx: Ctx) {
         sessionId: runnerSession.id,
         isOwner: access.isOwner,
       });
-      return NextResponse.json({ gate, lastVerify, workspace: status, mode: 'workspace' });
+      return NextResponse.json({ gate, lastVerify, workspace: status, mode: 'workspace', pr });
     } catch (e) {
       return NextResponse.json(
-        { error: e instanceof Error ? e.message : 'Workspace indisponível', lastVerify, mode: 'workspace' },
+        { error: e instanceof Error ? e.message : 'Workspace indisponível', lastVerify, mode: 'workspace', pr },
         { status: 502 },
       );
     }
@@ -77,7 +126,7 @@ export async function GET(req: Request, ctx: Ctx) {
     shipIncludesMigrations: false,
   });
 
-  return NextResponse.json({ gate, lastVerify, mode: 'files' });
+  return NextResponse.json({ gate, lastVerify, mode: 'files', pr });
 }
 
 /**

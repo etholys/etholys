@@ -47,6 +47,16 @@ health_ok() {
 for i in $(seq 1 48); do
   if health_ok; then
     echo "OK health"
+    # ANVIL preview: seed webpack cache from the production build so a cold preview is incremental.
+    if [ -n "${ANVIL_VOL:-}" ] && [ -d "$ANVIL_VOL" ]; then
+      mkdir -p "$ANVIL_VOL/cache/next/main"
+      if docker cp etholys-web-prod:/app/.next/cache/. "$ANVIL_VOL/cache/next/main/" 2>/dev/null; then
+        chown -R 10001:10001 "$ANVIL_VOL/cache/next" 2>/dev/null || true
+        echo "seeded ANVIL preview webpack cache from production"
+      else
+        echo "ANVIL preview cache seed skipped"
+      fi
+    fi
     echo "public /expedicion: checking via container"
     docker exec etholys-web-prod wget -qO- http://127.0.0.1:3000/expedicion/entrar 2>/dev/null | head -c 80 || true
     echo ""

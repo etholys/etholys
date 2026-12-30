@@ -257,6 +257,37 @@ export async function findOpenPullRequest(
   return list[0] ? { number: list[0].number, html_url: list[0].html_url } : null;
 }
 
+export type GithubPullState = {
+  number: number;
+  html_url: string;
+  state: string;
+  merged: boolean;
+  merged_at: string | null;
+  title?: string;
+};
+
+export async function getPullRequest(ref: GithubRepoRef, number: number): Promise<GithubPullState | null> {
+  try {
+    return await gh<GithubPullState>(`/repos/${ref.owner}/${ref.repo}/pulls/${number}`);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : '';
+    if (msg.includes('GitHub 404')) return null;
+    throw e;
+  }
+}
+
+/** Latest PR for this head branch, any state (open preferred). */
+export async function findPullRequestForHead(
+  ref: GithubRepoRef,
+  head: string,
+  base: string,
+): Promise<GithubPullState | null> {
+  const list = await gh<GithubPullState[]>(
+    `/repos/${ref.owner}/${ref.repo}/pulls?state=all&head=${encodeURIComponent(`${ref.owner}:${head}`)}&base=${encodeURIComponent(base)}&sort=updated&direction=desc&per_page=10`,
+  );
+  return list.find((p) => p.state === 'open') || list[0] || null;
+}
+
 /** Merge (squash) — falha se GitHub reportar conflito / checks obrigatórios em falta. */
 export async function mergePullRequest(
   ref: GithubRepoRef,

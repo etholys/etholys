@@ -6,6 +6,7 @@ import { signIn } from 'next-auth/react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useApp } from '@/app/providers';
 import { Globe, Eye, EyeOff, LogIn, UserPlus, Layers, Sparkles, Shield, Zap } from 'lucide-react';
+import { safeCallbackPath } from '@/lib/auth/safe-callback-path';
 
 export default function LoginPage() {
   return (
@@ -21,6 +22,7 @@ function LoginContent() {
   const { tr, locale, setLocale } = useApp();
   const inviteFromUrl = (searchParams.get('invite') || searchParams.get('code') || '').trim();
   const addAccount = searchParams.get('addAccount') === '1';
+  const callbackPath = safeCallbackPath(searchParams.get('callbackUrl'));
   const precommercial =
     (process.env.NEXT_PUBLIC_ETHOLYS_PRECOMMERCIAL || '').toLowerCase() === 'true' ||
     (process.env.NEXT_PUBLIC_ETHOLYS_PRECOMMERCIAL || '').toLowerCase() === '1' ||
@@ -173,6 +175,10 @@ function LoginContent() {
         /* convite já aceite ou inválido — seguir para o Hub */
       }
     }
+    if (callbackPath) {
+      router.replace(callbackPath);
+      return;
+    }
     const entry = await fetch('/api/workspace/entry-route', { cache: 'no-store' })
       .then((r) => (r.ok ? r.json() : { href: '/hub' }))
       .catch(() => ({ href: '/hub' }));
@@ -278,9 +284,11 @@ function LoginContent() {
     setGoogleLoading(true);
     const cb = form.inviteCode.trim()
       ? `/?invite=${encodeURIComponent(form.inviteCode.trim())}`
-      : addAccount
-        ? '/hub'
-        : '/';
+      : callbackPath
+        ? callbackPath
+        : addAccount
+          ? '/hub'
+          : '/';
     signIn('google', { redirect: true, callbackUrl: cb });
   };
 

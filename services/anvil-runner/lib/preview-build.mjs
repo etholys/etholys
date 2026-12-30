@@ -66,9 +66,41 @@ export function buildProgress(build, now = Date.now()) {
 
 /** Files created/updated/deleted in `rsync --itemize-changes` output (directories ignored). */
 export function countRsyncChanges(out) {
-  return String(out)
-    .split('\n')
-    .filter((l) => /^[<>c]f/.test(l) || /^\*deleting\s+.*[^/]$/.test(l)).length;
+  return rsyncChangedPaths(out).length;
+}
+
+/** Relative file paths from `rsync --itemize-changes` output. */
+export function rsyncChangedPaths(out) {
+  const paths = [];
+  for (const line of String(out).split('\n')) {
+    const updated = line.match(/^[<>c]f\S*\s+(.+)$/);
+    const deleted = line.match(/^\*deleting\s+(.+)$/);
+    const raw = (updated?.[1] || deleted?.[1] || '').trim().replace(/\\/g, '/');
+    if (!raw || raw.endsWith('/')) continue;
+    paths.push(raw);
+  }
+  return paths;
+}
+
+const DOC_EXT = /\.(md|mdx|txt)$/i;
+const DOC_DIR = /(^|\/)(docs|documentation)\//i;
+const DOC_ROOT = /^(README|LICENSE|CHANGELOG|AGENTS|CONTRIBUTING)(\.|$)/i;
+
+/** True when every changed path is documentation and cannot affect a Next production build. */
+export function isDocsOnlyChange(paths) {
+  if (!Array.isArray(paths) || paths.length === 0) return false;
+  return paths.every((p) => {
+    const n = String(p).replace(/\\/g, '/');
+    const base = n.split('/').pop() || n;
+    return DOC_EXT.test(n) || DOC_DIR.test(n) || DOC_ROOT.test(base);
+  });
+}
+
+/** Directory name for a persisted webpack cache (per repo / lockfile). */
+export function nextCacheDirName(raw) {
+  return String(raw || 'default')
+    .replace(/[^A-Za-z0-9._-]+/g, '_')
+    .slice(0, 80) || 'default';
 }
 
 /** next.config.js for the build dir: the workspace config + low-memory build settings. */

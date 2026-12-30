@@ -28,7 +28,7 @@ import {
   writeTerminal,
 } from './lib/terminal.mjs';
 
-const VERSION = '1.3.0';
+const VERSION = '1.3.1';
 const PORT = Number(process.env.PORT || 8790);
 const DATA = process.env.ANVIL_RUNNER_DATA || '/data';
 const REPOS = path.join(DATA, 'repos');
@@ -543,6 +543,21 @@ async function workspaceStatus(meta) {
     uncommitted,
     changedFiles: files,
     deps: depsState(meta),
+    prewarm: prewarmInfo(meta.workspaceId),
+  };
+}
+
+const PREWARM_EXPECTED_SEC = 140;
+
+function prewarmInfo(id) {
+  const job = verifyJobs.get(id);
+  if (!job?.prewarm) return { running: false, elapsedSec: 0, expectedSec: PREWARM_EXPECTED_SEC, progress: 1 };
+  const elapsedSec = Math.max(0, Math.round((Date.now() - job.startedAt) / 1000));
+  return {
+    running: true,
+    elapsedSec,
+    expectedSec: PREWARM_EXPECTED_SEC,
+    progress: Math.min(0.95, elapsedSec / PREWARM_EXPECTED_SEC),
   };
 }
 
@@ -746,7 +761,7 @@ function verifyTool(meta, body, ctx = {}) {
     return running.promise;
   }
   const promise = verifyOnce(meta, body, ctx).finally(() => verifyJobs.delete(id));
-  verifyJobs.set(id, { promise, prewarm: body.prewarm === true });
+  verifyJobs.set(id, { promise, prewarm: body.prewarm === true, startedAt: Date.now() });
   return promise;
 }
 

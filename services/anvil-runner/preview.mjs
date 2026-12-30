@@ -14,7 +14,7 @@ import { createRequire } from 'node:module';
 import { isValidWorkspaceId, capOutput } from './lib/paths.mjs';
 import { lockKey, schemaSha } from './lib/deps.mjs';
 import { acquireHeavy, heavyHolder, prodBuildActive } from './lib/heavy-lock.mjs';
-import { BUILD_STEPS, buildProgress, countRsyncChanges, parseBuildLine, stripAnsi, tunedNextConfig, upstreamHostHeaders } from './lib/preview-build.mjs';
+import { BUILD_STEPS, buildProgress, isDocsOnlyChange, nextCacheDirName, parseBuildLine, rsyncChangedPaths, stripAnsi, tunedNextConfig, upstreamHostHeaders } from './lib/preview-build.mjs';
 import {
   isPreviewNoise,
   parseCookies,
@@ -26,7 +26,7 @@ import {
   verifyGateToken,
 } from './lib/gate.mjs';
 
-const VERSION = '1.2.0';
+const VERSION = '1.2.1';
 const CONTROL_PORT = Number(process.env.ANVIL_PREVIEW_CONTROL_PORT || 8792);
 const PROXY_PORT = Number(process.env.ANVIL_PREVIEW_PROXY_PORT || 3100);
 const APP_PORT = 3101;
@@ -391,7 +391,7 @@ async function startPreview(id, opts = {}) {
     await prepareDatabase(app, depsRoot, gen, opts);
     if (gen !== state.generation) return;
     if (mode === 'dev') await startDev(app, gen);
-    else await buildAndStart({ app, key, depsRoot, gen, signal, rebuild: opts.rebuild === true });
+    else await buildAndStart({ app, key, depsRoot, gen, signal, rebuild: opts.rebuild === true, cacheKey: meta.repoKey || key });
   })().catch(async (e) => {
     if (gen !== state.generation) return;
     state.phase = 'error';
@@ -489,6 +489,49 @@ async function startDev(app, gen) {
  * Mirror the workspace app into the stable build dir (same absolute path for every session, so
  * the webpack cache in .next/cache stays valid). Returns the number of files that changed.
  */
+function cacheHasWebpack(dir) {
+  return fs.existsSync(path.join(dir, 'webpack')) || fs.existsSync(path.join(dir, 'cache', 'webpack'));
+}
+
+async function copyCacheTree(src, dest) {
+  await fsp.mkdir(path.dirname(dest), { recursive: true });
+  const r = await run('rsync', ['-a', '--delete', `${src}/`, `${dest}/`], { timeoutMs: 300_000 });
+  if (r.code !== 0) throw new Error(`cache copy failed\n${r.out.slice(-800)}`);
+}
+
+/** Restore webpack cache from the per-project copy, then from production main. */
+async function seedNextCache(cacheKey) {
+  const dest = path.join(BUILD_DIR, '.next', 'cache');
+  if (cacheHasWebpack(dest)) return false;
+  const candidates = [
+    path.join(CACHE, 'next', nextCacheDirName(cacheKey)),
+    path.join(CACHE, 'next', 'main'),
+  ];
+  for (const src of candidates) {
+    if (!cacheHasWebpack(src) && !fs.existsSync(src)) continue;
+    if (!fs.existsSync(src)) continue;
+    try {
+      await copyCacheTree(src, dest);
+      log(`seeded webpack cache from ${path.basename(path.dirname(src))}/${path.basename(src)}`);
+      return true;
+    } catch (e) {
+      log(`cache seed skipped: ${e?.message || e}`);
+    }
+  }
+  return false;
+}
+
+async function persistNextCache(cacheKey) {
+  const src = path.join(BUILD_DIR, '.next', 'cache');
+  if (!fs.existsSync(src)) return;
+  const dest = path.join(CACHE, 'next', nextCacheDirName(cacheKey));
+  try {
+    await copyCacheTree(src, dest);
+  } catch (e) {
+    log(`cache persist skipped: ${e?.message || e}`);
+  }
+}
+
 async function syncBuildDir(app, depsRoot) {
   await fsp.mkdir(BUILD_DIR, { recursive: true });
   const r = await run(
@@ -502,18 +545,21 @@ async function syncBuildDir(app, depsRoot) {
     { timeoutMs: 300_000 },
   );
   if (r.code !== 0) throw new Error(`rsync to build dir failed\n${r.out.slice(-1500)}`);
-  let changes = countRsyncChanges(r.out);
+  const rsyncPaths = rsyncChangedPaths(r.out);
+  let changes = rsyncPaths.length;
+  let configChanged = false;
   const writeIfChanged = async (file, content) => {
     const cur = await fsp.readFile(file, 'utf8').catch(() => null);
     if (cur === content) return;
     await fsp.writeFile(file, content);
     changes += 1;
+    configChanged = true;
   };
   const baseCfg = await fsp.readFile(path.join(app, 'next.config.js'), 'utf8').catch(() => 'module.exports = {};\n');
   await writeIfChanged(path.join(BUILD_DIR, 'next.config.anvil-base.js'), baseCfg);
   await writeIfChanged(path.join(BUILD_DIR, 'next.config.js'), tunedNextConfig());
   await ensureNodeModules(BUILD_DIR, depsRoot);
-  return changes;
+  return { changes, rsyncPaths, configChanged, docsOnly: !configChanged && isDocsOnlyChange(rsyncPaths) };
 }
 
 function buildEnv(extra = {}) {
@@ -528,28 +574,30 @@ function buildEnv(extra = {}) {
   });
 }
 
-async function buildAndStart({ app, key, depsRoot, gen, signal, rebuild }) {
+async function buildAndStart({ app, key, depsRoot, gen, signal, rebuild, cacheKey }) {
   state.phase = 'building';
   state.build = { step: 'sync', label: BUILD_STEPS.sync, pages: null, startedAt: null, expectedSec: null, warm: false, reused: false, waitReason: null };
-  const changes = await syncBuildDir(app, depsRoot);
+  await seedNextCache(cacheKey || key);
+  const sync = await syncBuildDir(app, depsRoot);
   if (gen !== state.generation) return;
   const schema = schemaSha(path.join(app, 'prisma', 'schema.prisma'));
   const stamp = readJson(BUILD_STAMP, null);
-  const reusable =
-    !rebuild && changes === 0 && stamp?.ok && stamp.lockKey === key && stamp.schemaSha === schema && fs.existsSync(path.join(BUILD_DIR, '.next', 'BUILD_ID'));
+  const hasBuild = stamp?.ok && stamp.lockKey === key && stamp.schemaSha === schema && fs.existsSync(path.join(BUILD_DIR, '.next', 'BUILD_ID'));
+  const reusable = !rebuild && hasBuild && (sync.changes === 0 || sync.docsOnly);
   if (reusable) {
     state.build.reused = true;
     const last = (readJson(BUILD_STATS, { runs: [] }).runs || []).slice(-1)[0];
     state.metrics = last ? { ...last, reused: true } : null;
-    log('build dir unchanged since the last successful build — reusing it');
+    log(sync.docsOnly ? 'only documentation changed — reusing the last production build' : 'build dir unchanged since the last successful build — reusing it');
   } else {
-    log(`${changes} file(s) changed since the last build`);
+    log(`${sync.changes} file(s) changed since the last build`);
     for (let attempt = 1; ; attempt++) {
       const outcome = await buildOnce({ key, schema, gen, signal });
       if (outcome === 'done' || gen !== state.generation) break;
       if (outcome !== 'prod-deploy' || attempt >= 4) throw new Error('next build interrupted');
       log('production deploy started — build stopped, will resume when it finishes');
     }
+    if (gen === state.generation) await persistNextCache(cacheKey || key);
   }
   if (gen !== state.generation) return;
   await startServer(gen);

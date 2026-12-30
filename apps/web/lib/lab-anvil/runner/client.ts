@@ -19,6 +19,7 @@ export type RunnerWorkspaceStatus = {
   changedFiles: RunnerChangedFile[];
   deps: { state: string; key?: string; log?: string };
   created?: boolean;
+  prewarm?: { running: boolean; elapsedSec: number; expectedSec: number; progress: number };
 };
 
 export type RunnerExecResult = {

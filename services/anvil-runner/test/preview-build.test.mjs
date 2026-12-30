@@ -5,7 +5,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { describe, it } from 'node:test';
 import { acquireHeavy, heavyHolder, prodBuildActive } from '../lib/heavy-lock.mjs';
-import { buildProgress, countRsyncChanges, parseBuildLine, stripAnsi, tunedNextConfig, upstreamHostHeaders } from '../lib/preview-build.mjs';
+import { buildProgress, countRsyncChanges, isDocsOnlyChange, nextCacheDirName, parseBuildLine, rsyncChangedPaths, stripAnsi, tunedNextConfig, upstreamHostHeaders } from '../lib/preview-build.mjs';
 
 const require = createRequire(import.meta.url);
 
@@ -54,6 +54,13 @@ describe('next build progress', () => {
     const out = ['cd+++++++++ app/new/', '>f+++++++++ app/new/page.tsx', '>fc.t...... lib/a.ts', '*deleting   lib/old.ts', '*deleting   lib/gone/', '.d..t...... app/'].join('\n');
     assert.equal(countRsyncChanges(out), 3);
     assert.equal(countRsyncChanges(''), 0);
+    assert.deepEqual(rsyncChangedPaths(out), ['app/new/page.tsx', 'lib/a.ts', 'lib/old.ts']);
+  });
+  it('treats markdown-only rsync diffs as skippable for next build', () => {
+    assert.equal(isDocsOnlyChange(['README.md', 'docs/architecture/lab-anvil.md']), true);
+    assert.equal(isDocsOnlyChange(['app/hub/page.tsx']), false);
+    assert.equal(isDocsOnlyChange([]), false);
+    assert.equal(nextCacheDirName('github.com/etholys/etholys'), 'github.com_etholys_etholys');
   });
   it('wraps the workspace next.config with low-memory build settings', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'anvil-cfg-'));

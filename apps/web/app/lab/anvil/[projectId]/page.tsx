@@ -7,6 +7,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
 import { postLongJson, readSse } from '@/lib/lab-anvil/client-fetch';
 import { lastTurnTodos, type TodoItem } from '@/lib/lab-anvil/agent/todos';
+import { canMergeOpenPr, prStateLabel, type AnvilPrGithubState } from '@/lib/lab-anvil/pr-state';
 import {
   Hammer,
   Send,
@@ -110,6 +111,7 @@ type WorkspaceStatus = {
   uncommitted: number;
   changedFiles: Array<{ status: string; path: string }>;
   deps: { state: string };
+  prewarm?: { running: boolean; elapsedSec: number; expectedSec: number; progress: number };
 };
 
 function summarizeToolInput(input: unknown): string {
@@ -290,6 +292,13 @@ export default function AnvilProjectPage() {
     merged: boolean;
     deployed: boolean;
   } | null>(null);
+  const [prState, setPrState] = useState<{
+    number: number;
+    url: string;
+    state: AnvilPrGithubState;
+    merged: boolean;
+    title?: string;
+  } | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
 
   const t = (es: string, pt: string, en: string) =>
@@ -319,6 +328,13 @@ export default function AnvilProjectPage() {
     // Turno sem resposta final e já sem loop no servidor ⇒ foi interrompido (ex.: reinício do web).
     const last = msgs[msgs.length - 1];
     setInterrupted(!data.running && !!last && last.role !== 'assistant' && last.metaJson?.toolName !== 'undo');
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      if (url.searchParams.get('session') !== id) {
+        url.searchParams.set('session', id);
+        window.history.replaceState(null, '', url);
+      }
+    }
   }, []);
 
   const loadFiles = useCallback(async () => {
@@ -348,6 +364,7 @@ export default function AnvilProjectPage() {
     const data = await res.json();
     if (data.workspace) setWsStatus(data.workspace);
     setPublishGate(data.gate || null);
+    setPrState(data.pr || null);
     if (data.lastVerify?.ok != null) setVerifyOk(!!data.lastVerify.ok);
     if (data.lastVerify?.logTail) setVerifyLog((prev) => prev || data.lastVerify.logTail);
   }, [projectId, sessionId]);
@@ -504,6 +521,15 @@ export default function AnvilProjectPage() {
     loadProject();
   }, [loadProject]);
 
+  // ?session=<id> na URL abre essa sessão (partilha / reload).
+  useEffect(() => {
+    if (!project || sessionId) return;
+    const wanted = typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('session') : null;
+    if (wanted && project.sessions.some((s) => s.id === wanted)) {
+      void loadSession(wanted);
+    }
+  }, [project, sessionId, loadSession]);
+
   useEffect(() => {
     if (tab === 'files' && project && isFileWorkspace(project.workspaceKind)) {
       loadFiles();
@@ -559,6 +585,23 @@ export default function AnvilProjectPage() {
     setGitBusy('verify');
     setError('');
     try {
+      if (sessionId && wsStatus?.prewarm?.running) {
+        setVerifyLog(
+          t(
+            'preparando cache… el typecheck en frío tarda ~2 min; el verify espera a que termine.',
+            'preparando cache… o typecheck a frio demora ~2 min; o verify espera que termine.',
+            'preparing cache… a cold typecheck takes ~2 min; verify waits until it finishes.',
+          ),
+        );
+        const started = Date.now();
+        while (Date.now() - started < 180_000) {
+          const res = await fetch(`/api/lab/anvil/sessions/${sessionId}/workspace`);
+          const data = await res.json().catch(() => ({}));
+          if (data.status) setWsStatus(data.status);
+          if (!data.status?.prewarm?.running) break;
+          await new Promise((r) => setTimeout(r, 2000));
+        }
+      }
       const { ok, data } = await postLongJson<{ outcome?: unknown }>(
         `/api/lab/anvil/projects/${projectId}/test/verify`,
         { scope, sessionId: wsEnabled !== false ? sessionId || undefined : undefined },
@@ -635,6 +678,7 @@ export default function AnvilProjectPage() {
     setWsStatus(null);
     setWsDiff('');
     setPublishResult(null);
+    setPrState(null);
     setLivePreview(null);
     setPreviewFrame(null);
     setMention(null);
@@ -647,10 +691,17 @@ export default function AnvilProjectPage() {
 
   useEffect(() => {
     if (!sessionId || !project || !isGitWorkspace(project.workspaceKind)) return;
-    if (tab === 'workspace' || tab === 'test' || tab === 'publish') {
-      loadWorkspace(sessionId);
-    }
-  }, [tab, sessionId, project?.workspaceKind, project, loadWorkspace]);
+    loadWorkspace(sessionId);
+  }, [sessionId, project?.workspaceKind, project, loadWorkspace]);
+
+  const prewarmRunning = !!wsStatus?.prewarm?.running;
+  useEffect(() => {
+    if (!sessionId || !prewarmRunning) return;
+    const iv = setInterval(() => {
+      void loadWorkspace(sessionId);
+    }, 2000);
+    return () => clearInterval(iv);
+  }, [sessionId, prewarmRunning, loadWorkspace]);
 
   // Sync preview URL from deploy target config
   useEffect(() => {
@@ -671,9 +722,9 @@ export default function AnvilProjectPage() {
       setError(data.error || 'Erro');
       return;
     }
-    setSessionId(data.session.id);
     setMessages([]);
     setTab('chat');
+    await loadSession(data.session.id);
     await loadProject();
   };
 
@@ -692,8 +743,10 @@ export default function AnvilProjectPage() {
         return;
       }
       sid = data.session.id;
-      setSessionId(sid);
+      if (!sid) return;
+      await loadSession(sid);
     }
+    if (!sid) return;
 
     const text = input.trim();
     setInput('');
@@ -1014,6 +1067,7 @@ export default function AnvilProjectPage() {
       });
       await loadProject();
       await loadWorkspace(sessionId);
+      await loadPublishGate();
     } finally {
       setGitBusy(null);
     }
@@ -1155,6 +1209,28 @@ export default function AnvilProjectPage() {
           </button>
         ))}
       </div>
+
+      {prewarmRunning && (
+        <div className="rounded-xl border border-amber-500/20 bg-amber-500/5 px-4 py-3 space-y-1.5">
+          <div className="flex items-center justify-between gap-2 text-xs text-amber-200">
+            <span className="flex items-center gap-2">
+              <Loader2 className="w-3 h-3 animate-spin" />
+              {t('preparando cache…', 'preparando cache…', 'preparing cache…')}
+            </span>
+            <span className="font-mono text-slate-400">
+              {fmtDuration(wsStatus?.prewarm?.elapsedSec ?? 0)} · ~
+              {fmtDuration(Math.max(0, (wsStatus?.prewarm?.expectedSec ?? 140) - (wsStatus?.prewarm?.elapsedSec ?? 0)))}{' '}
+              {t('restantes', 'restantes', 'left')}
+            </span>
+          </div>
+          <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden">
+            <div
+              className="h-full bg-amber-500 transition-all duration-700"
+              style={{ width: `${Math.round(Math.max(0.04, wsStatus?.prewarm?.progress ?? 0.04) * 100)}%` }}
+            />
+          </div>
+        </div>
+      )}
 
       {tab === 'chat' && (
         <div className="grid grid-cols-1 lg:grid-cols-[220px_1fr] gap-4">
@@ -2051,6 +2127,15 @@ export default function AnvilProjectPage() {
               'Static verify before publish. On prod dispatches CI; locally runs tsc if ANVIL_ALLOW_LOCAL_VERIFY=1.',
             )}
           </p>
+          {prewarmRunning && (
+            <p className="text-xs text-amber-200">
+              {t(
+                'preparando cache… el primer verify espera a que termine el typecheck en segundo plano.',
+                'preparando cache… o primeiro verify espera o typecheck em segundo plano terminar.',
+                'preparing cache… the first verify waits for the background typecheck to finish.',
+              )}
+            </p>
+          )}
           <div className="flex flex-wrap gap-2 items-center">
             <button
               type="button"
@@ -2157,24 +2242,47 @@ export default function AnvilProjectPage() {
                   'Without a verify of the current content, Publish runs typecheck + relevant tests first. Merges main before the PR (stops on conflict, no data loss). Merge + Deploy squashes into main and triggers Ship (Contabo).',
                 )}
               </p>
+              {prState && (
+                <div className="text-sm bg-slate-800/60 rounded-xl px-4 py-3 border border-slate-700 space-y-1">
+                  <a href={prState.url} target="_blank" rel="noreferrer" className="text-amber-400 hover:underline">
+                    PR #{prState.number}
+                  </a>
+                  <p className="text-xs text-slate-400">
+                    {prStateLabel(prState.state, locale === 'pt' || locale === 'en' ? locale : 'es')}
+                    {prState.title ? ` · ${prState.title}` : ''}
+                  </p>
+                </div>
+              )}
               <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
                   onClick={() => publishWorkspace('pr')}
-                  disabled={!isOwner || gitBusy === 'publish'}
+                  disabled={!isOwner || gitBusy === 'publish' || prState?.state === 'merged'}
                   className="flex items-center gap-2 px-4 py-2 rounded-lg bg-amber-600 text-white hover:bg-amber-500 disabled:opacity-50 text-sm"
                 >
                   {gitBusy === 'publish' ? <Loader2 className="w-4 h-4 animate-spin" /> : <GitBranch className="w-4 h-4" />}
-                  {t('Abrir PR', 'Abrir PR', 'Open PR')}
+                  {prState?.state === 'open'
+                    ? t('Actualizar PR', 'Atualizar PR', 'Update PR')
+                    : prState?.state === 'closed'
+                      ? t('Abrir PR nueva', 'Abrir PR nova', 'Open new PR')
+                      : t('Abrir PR', 'Abrir PR', 'Open PR')}
                 </button>
                 <button
                   type="button"
                   onClick={() => publishWorkspace('merge_ship')}
-                  disabled={!isOwner || gitBusy === 'publish'}
+                  disabled={!isOwner || gitBusy === 'publish' || !canMergeOpenPr(prState?.state)}
                   className="flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-700 text-white hover:bg-emerald-600 disabled:opacity-50 text-sm"
                 >
                   <Rocket className="w-4 h-4" />
                   {t('Merge + Deploy prod', 'Merge + Deploy prod', 'Merge + Deploy prod')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => loadPublishGate()}
+                  disabled={gitBusy === 'publish'}
+                  className="px-3 py-2 rounded-lg border border-slate-600 text-slate-300 hover:bg-slate-800 disabled:opacity-50 text-sm"
+                >
+                  {t('Actualizar estado', 'Atualizar estado', 'Refresh state')}
                 </button>
               </div>
               {publishResult && (
@@ -2185,7 +2293,11 @@ export default function AnvilProjectPage() {
                     </a>
                   )}
                   <p className="text-xs text-slate-400">
-                    {publishResult.merged ? 'merged ✓' : 'PR aberta (não merged)'}
+                    {prState
+                      ? prStateLabel(prState.state, locale === 'pt' || locale === 'en' ? locale : 'es')
+                      : publishResult.merged
+                        ? 'merged ✓'
+                        : t('PR abierta (no merged)', 'PR aberta (não merged)', 'PR open (not merged)')}
                     {publishResult.deployed ? ' · deploy Contabo disparado (10–20 min)' : ''}
                   </p>
                 </div>

@@ -1,8 +1,8 @@
 # ETHOLYS Lab — ANVIL (agente de engenharia interno)
 
 **Status:** F0–F4 feito · **F5 MVP** (motor agente com tools, test verify, publish gates) · **F5c live preview** · **F5d streaming, stop, terminal, checkpoints** · **F5e preview build de produção + verify incremental** · ponte MUSE → ANVIL  
-**Versão:** 0.7  
-**Data:** 2026-12-23  
+**Versão:** 0.7.1  
+**Data:** 2026-12-30  
 **Público:** admin Etholys / agentes de IA  
 
 **Fonte de verdade** para o desenvolvedor de código interno (**estilo Claude Code** no browser: chat → aplica ficheiros → PR → Contabo), exclusivo do Lab.  
@@ -233,7 +233,11 @@ Login no iframe: o preview é cross-site (embutido em app.etholys.com), por isso
 | UI | Separador Preview: selector “App completa (build)” / “Rápido (dev)”, barra de progresso por passo (compile → page data → páginas estáticas x/y → finalize), decorrido + ETA (duração do último build cold/incremental), motivo de espera, últimas linhas do log, métricas do último build |
 | Verify incremental | tsbuildinfo **dentro** do workspace (`<depsDir>/.anvil-verify.tsbuildinfo.anvil`, excluído do git) ⇒ caminhos relativos iguais em todos os workspaces; workspace novo copia `cache/tsbuild/warm-<lock>-<dir>.tsbuildinfo` (actualizado após cada verify) e só rechecka o que difere. Workspace novo com deps prontas ⇒ prewarm em background (`tsc` sem testes; um verify real espera por ele e corre fresco) |
 | Deps | `package-lock` novo ⇒ cópia (`cp -a`, não hardlinks) do install pronto mais recente + `npm install --prefer-offline` (fallback `npm ci`); mantém os 3 installs mais recentes + os usados por workspaces |
-| Publish | Re-verify mantém-se quando o tree mudou (merge de `main` pode partir tipos fora dos ficheiros da sessão), mas agora é incremental |
+| Publish | Re-verify mantém-se quando o tree mudou (merge de `main` pode partir tipos fora dos ficheiros da sessão), mas agora é incremental. O painel consulta o GitHub (`open` / `closed` / `merged`) ao abrir e no refresh; Merge + Deploy só com PR aberta |
+| URL | `?session=<id>` selecciona a sessão; login respeita `callbackUrl` relativo same-origin |
+| Middleware | `/api/internal/*` isento das verificações de scope (as rotas autenticam-se); fetches internos com timeout 5 s e fallback se o JWT não tiver claims |
+| Cache preview | `.next/cache` persistido por repo em `/data/cache/next/`; seed a partir do cache de produção (`main`) após deploy web; skip `next build` se só documentação mudou |
+| Prewarm | Status do workspace expõe `prewarm`; a UI mostra «preparando cache…» com progresso em vez de um verify aparentemente bloqueado |
 
 ### Ponte MUSE
 
